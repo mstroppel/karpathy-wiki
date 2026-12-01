@@ -1,4 +1,4 @@
-FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS opencode
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS opencode
 
 # The OpenCode CLI is downloaded from the npm registry and verified against
 # the pinned sha512 digest (hex) for the supported amd64 architecture.
