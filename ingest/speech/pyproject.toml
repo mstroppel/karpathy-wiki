@@ -19,7 +19,7 @@ Source = "https://github.com/mstroppel/karpathy-wiki"
 whisper = ["faster-whisper==1.2.1"]
 # Hosted Mistral transcription talks to the REST API over the pinned httpx
 # client; every dependency is hash-pinned in requirements.txt.
-mistral = ["httpx==0.28.1"]
+mistral = ["httpx==0.29.0"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
