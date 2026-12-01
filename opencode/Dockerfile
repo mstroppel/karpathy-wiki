@@ -55,7 +55,7 @@ ENTRYPOINT ["karpathy-wiki-entrypoint"]
 
 # Both images share the same checksum-verified CLI; external-server mode still
 # needs it for version discovery. Never download a second independent CLI pin.
-FROM node:26-bookworm-slim@sha256:5df79989ed685e09f0a98019db4cebfb22fb9df1a53c0161664a011f7ff6b0f1 AS openchamber
+FROM node:26-bookworm-slim@sha256:0042e17d232a87a2cd485be1da7900fca4d10a4ad11b29e9285da1d2e54798c9 AS openchamber
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates git \
     && rm -rf /var/lib/apt/lists/*
