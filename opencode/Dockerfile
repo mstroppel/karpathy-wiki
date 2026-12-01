@@ -1,4 +1,4 @@
-FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS opencode
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS opencode
 
 # The OpenCode CLI is downloaded from the npm registry and verified against
 # the pinned sha512 digest (hex) for the supported amd64 architecture.
@@ -55,7 +55,7 @@ ENTRYPOINT ["karpathy-wiki-entrypoint"]
 
 # Both images share the same checksum-verified CLI; external-server mode still
 # needs it for version discovery. Never download a second independent CLI pin.
-FROM node:26-bookworm-slim@sha256:5df79989ed685e09f0a98019db4cebfb22fb9df1a53c0161664a011f7ff6b0f1 AS openchamber
+FROM node:26-bookworm-slim@sha256:0042e17d232a87a2cd485be1da7900fca4d10a4ad11b29e9285da1d2e54798c9 AS openchamber
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates git \
     && rm -rf /var/lib/apt/lists/*
