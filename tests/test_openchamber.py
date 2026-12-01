@@ -63,9 +63,18 @@ class OpenChamberTests(unittest.TestCase):
         manifest = json.loads((ROOT / "openchamber/package.json").read_text())
         lock = json.loads((ROOT / "openchamber/package-lock.json").read_text())
         self.assertEqual(lock["packages"][""]["dependencies"], manifest["dependencies"])
-        for name, package in lock["packages"].items():
-            if name:
-                self.assertIn("integrity", package, name)
+        packages = lock["packages"]
+        for path, package in packages.items():
+            if not path:
+                continue
+            if package.get("inBundle") is True and "resolved" not in package:
+                # npm ships these entries inside the parent's verified tarball.
+                parent_path, _, name = path.rpartition("/node_modules/")
+                parent = packages.get(parent_path, {})
+                self.assertIn(name, parent.get("bundleDependencies", []), path)
+                self.assertTrue(parent.get("integrity"), path)
+            else:
+                self.assertTrue(package.get("integrity"), path)
         dockerfile = (ROOT / "opencode/Dockerfile").read_text()
         self.assertIn("AS openchamber", dockerfile)
         self.assertIn("COPY --from=opencode /usr/local/bin/opencode", dockerfile)
