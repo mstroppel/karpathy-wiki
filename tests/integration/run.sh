@@ -186,6 +186,11 @@ node tests/integration/publication.mjs "$scratch_dir/data" new publish \
 wiki_git add sources/webdav
 wiki_git -c commit.gpgsign=false commit -m "docs(wiki): import integration source" \
   || fail "cannot commit the first wiki source page"
+silverbullet_note=$(compose exec -T opencode curl -fsS \
+  http://silverbullet:3000/sources/webdav/notes.md/index) \
+  || fail "silverbullet did not serve the published WebDAV wiki page"
+printf '%s\n' "$silverbullet_note" | grep -Eq '<h1[^>]*>Integration note</h1>' \
+  || fail "silverbullet did not render the published WebDAV wiki page"
 printf '# Meeting\n\nMax Mustermann approved the revised draft.\n' >"$scratch_dir/fixture/Wiki Sources/notes.md"
 printf '<!DOCTYPE html>\r\n<p title="Max&#32;Mustermann">Max <b>Mustermann</b> approved the revised draft.</p><script>/* fixture */</script>\r\n' >"$scratch_dir/fixture/Wiki Sources/notes.html"
 python3 tests/integration/xlsx_fixture.py "$scratch_dir/fixture/Wiki Sources/evaluation.xlsx" revised
