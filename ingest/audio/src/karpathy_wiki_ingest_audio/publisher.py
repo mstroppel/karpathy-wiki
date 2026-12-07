@@ -107,6 +107,7 @@ TRANSCRIPT_DIRECTORY = "recordings"
 
 RENDERER_VERSION = 3
 METADATA_REVIEW = "Audio-Titel oder Herkunft geändert; Wiki-Seite prüfen"
+SPEECH_JOB_PREFIX = "audio-generation:"
 
 
 @dataclass(frozen=True)
@@ -739,12 +740,12 @@ def cycle_idempotency_key(
 ) -> str:
     """Stable identity of a cycle: upstream revisions and redactions."""
     inputs: dict[str, object] = {"fingerprint": fingerprint, "inventory": inventory}
-    prefix = "audio-publication"
+    prefix = "audio-publication:"
     if speech_identity is not None:
         # Reproduce an existing key for lookup only. New jobs never bind the worker.
         inputs["speech"] = speech_identity
-        prefix = "audio-generation"
-    return f"{prefix}:{digest(json.dumps(inputs, ensure_ascii=False, sort_keys=True))}"
+        prefix = SPEECH_JOB_PREFIX
+    return f"{prefix}{digest(json.dumps(inputs, ensure_ascii=False, sort_keys=True))}"
 
 
 def published_matches(
@@ -857,7 +858,13 @@ def publish_with_heartbeat(
 
 def supersede_lost_inputs(store: StateStore, current_job_id: str, *, now: int) -> None:
     for pending in store.pending_jobs("ingest"):
-        if pending.id == current_job_id or pending.payload.get("provider") != SOURCE_NAME:
+        # A previous speech-dependent job may match a snapshot that returns
+        # later. Its key doesn't let us prove that its inventory is obsolete.
+        if (
+            pending.id == current_job_id
+            or pending.payload.get("provider") != SOURCE_NAME
+            or (pending.idempotency_key or "").startswith(SPEECH_JOB_PREFIX)
+        ):
             continue
         store.supersede(pending.id, now=now)
         LOG.info(
@@ -883,7 +890,7 @@ def existing_publication_job(
     older_jobs = [
         job
         for job in store.unresolved_ingest_jobs(SOURCE_NAME)
-        if (job.idempotency_key or "").startswith("audio-generation:")
+        if (job.idempotency_key or "").startswith(SPEECH_JOB_PREFIX)
         and job.payload.get("upstream_files") == len(inventory)
     ]
     if not older_jobs:
@@ -902,14 +909,9 @@ def existing_publication_job(
         if candidate.idempotency_key in matching_keys:
             return candidate
 
-    # Older jobs did not record their inventory or speech identity separately.
-    # A same-size job newer than the last publication could still own these
-    # inputs. Leave it intact instead of resetting attempts or submitting work.
-    last_publication = previous.metadata.get("created_at") if previous is not None else None
-    if any(
-        not isinstance(last_publication, int) or job.updated_at >= last_publication
-        for job in older_jobs
-    ) and not published_matches(sanitized, anonymizer, inventory):
+    # A later publication doesn't rule out an older job: the original
+    # inventory could have returned with the same recorded file count.
+    if not published_matches(sanitized, anonymizer, inventory):
         raise UncertainAudioJob("an existing audio job may still own the current inputs")
     return None
 

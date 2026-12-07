@@ -1575,6 +1575,35 @@ class DurableCycleTests(CycleHarness):
         )
         self.assertIsNone(self.store.job_by_idempotency_key(key))
 
+    def test_returning_inventory_cannot_bypass_an_older_unidentified_failed_job(self):
+        from karpathy_wiki_ingest_audio import publisher
+        from karpathy_wiki_speech import cache
+
+        write_recording(self.incoming, "first.mp3", b"inventory A")
+        worker = cache.current_worker_identity(self.speech_root)
+        identity = cache.options_key({"worker": worker, "language": None, "diarize": False})
+        existing = self.failed_full_hash_job(identity, dead=True)
+
+        self.pipeline = TranscriptionOptions(model="worker-for-b")
+        self.announce_worker()
+        write_recording(self.incoming, "first.mp3", b"inventory B")
+        self.assertEqual(self.cycle(store=None), (1, 0, False))
+        generation_b = self.active()
+        self.use_full_hash_publication()
+
+        self.pipeline = TranscriptionOptions(model="updated-worker")
+        self.announce_worker()
+        write_recording(self.incoming, "first.mp3", b"inventory A")
+        with mock.patch.object(publisher, "publish_generation") as publish:
+            self.assertEqual(self.cycle(options=TranscriptionOptions(language="de")), (0, 1, False))
+        publish.assert_not_called()
+        self.assertEqual(self.active(), generation_b)
+        self.assertEqual(self.store.job(existing.id), existing)
+        key = cycle_idempotency_key(
+            anonymizer().fingerprint, audio_inventory(self.incoming, DEFAULT_LIMITS)
+        )
+        self.assertIsNone(self.store.job_by_idempotency_key(key))
+
     def test_worker_change_during_request_keeps_previous_generation(self):
         from karpathy_wiki_ingest_audio import publisher
 
