@@ -153,11 +153,18 @@ until compose exec -T opencode curl -sS -o /dev/null http://127.0.0.1:4096/ 2>/d
 done
 
 i=0
-until compose exec -T opencode curl -sS -o /dev/null http://silverbullet:3000/ 2>/dev/null; do
+until silverbullet_index=$(compose exec -T opencode curl -fsS \
+  http://silverbullet:3000/.fs/index.md 2>/dev/null); do
   i=$((i + 1))
-  [ "$i" -lt 30 ] || fail "silverbullet does not answer HTTP on port 3000"
+  [ "$i" -lt 30 ] || fail "silverbullet did not serve the wiki index"
   sleep 2
 done
+[ "$silverbullet_index" = "$(cat "$scratch_dir/data/wiki/index.md")" ] \
+  || fail "silverbullet did not return the initialized wiki index"
+silverbullet_home=$(compose exec -T opencode curl -fsS http://silverbullet:3000/) \
+  || fail "silverbullet did not serve the wiki home page"
+printf '%s\n' "$silverbullet_home" | grep -Eq '<h1[^>]*>Integration Wiki</h1>' \
+  || fail "silverbullet home page did not render the initialized wiki index"
 silverbullet_space_writable=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/space"}}{{.RW}}{{end}}{{end}}' "$project_name-silverbullet-1")
 [ "$silverbullet_space_writable" = false ] || fail "silverbullet wiki mount is not read-only"
 if compose exec -T silverbullet sh -c 'touch /space/.integration-write-check' >/dev/null 2>&1; then
@@ -179,6 +186,11 @@ node tests/integration/publication.mjs "$scratch_dir/data" new publish \
 wiki_git add sources/webdav
 wiki_git -c commit.gpgsign=false commit -m "docs(wiki): import integration source" \
   || fail "cannot commit the first wiki source page"
+silverbullet_note=$(compose exec -T opencode curl -fsS \
+  http://silverbullet:3000/sources/webdav/notes.md/index) \
+  || fail "silverbullet did not serve the published WebDAV wiki page"
+printf '%s\n' "$silverbullet_note" | grep -Eq '<h1[^>]*>Integration note</h1>' \
+  || fail "silverbullet did not render the published WebDAV wiki page"
 printf '# Meeting\n\nMax Mustermann approved the revised draft.\n' >"$scratch_dir/fixture/Wiki Sources/notes.md"
 printf '<!DOCTYPE html>\r\n<p title="Max&#32;Mustermann">Max <b>Mustermann</b> approved the revised draft.</p><script>/* fixture */</script>\r\n' >"$scratch_dir/fixture/Wiki Sources/notes.html"
 python3 tests/integration/xlsx_fixture.py "$scratch_dir/fixture/Wiki Sources/evaluation.xlsx" revised
