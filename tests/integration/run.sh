@@ -161,6 +161,10 @@ until silverbullet_index=$(compose exec -T opencode curl -fsS \
 done
 [ "$silverbullet_index" = "$(cat "$scratch_dir/data/wiki/index.md")" ] \
   || fail "silverbullet did not return the initialized wiki index"
+silverbullet_home=$(compose exec -T opencode curl -fsS http://silverbullet:3000/) \
+  || fail "silverbullet did not serve the wiki home page"
+printf '%s\n' "$silverbullet_home" | grep -Eq '<h1[^>]*>Integration Wiki</h1>' \
+  || fail "silverbullet home page did not render the initialized wiki index"
 silverbullet_space_writable=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/space"}}{{.RW}}{{end}}{{end}}' "$project_name-silverbullet-1")
 [ "$silverbullet_space_writable" = false ] || fail "silverbullet wiki mount is not read-only"
 if compose exec -T silverbullet sh -c 'touch /space/.integration-write-check' >/dev/null 2>&1; then
