@@ -424,11 +424,13 @@ services:
 
   silverbullet:
     image: ghcr.io/silverbulletmd/silverbullet:3.0.1
+    # The image entrypoint prepends the data folder before CLI arguments.
+    entrypoint: ["/silverbullet"]
+    command: ["publish", "/space"]
     user: "${PUID:-1000}:${PGID:-1000}"
     restart: unless-stopped
     environment:
       TZ: ${TZ:-UTC}
-      SB_READ_ONLY: "1"
       SB_INDEX_PAGE: index
       SB_SPACE_IGNORE: |-
         AGENTS.md

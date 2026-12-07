@@ -153,11 +153,14 @@ until compose exec -T opencode curl -sS -o /dev/null http://127.0.0.1:4096/ 2>/d
 done
 
 i=0
-until compose exec -T opencode curl -sS -o /dev/null http://silverbullet:3000/ 2>/dev/null; do
+until silverbullet_index=$(compose exec -T opencode curl -fsS \
+  http://silverbullet:3000/.fs/index.md 2>/dev/null); do
   i=$((i + 1))
-  [ "$i" -lt 30 ] || fail "silverbullet does not answer HTTP on port 3000"
+  [ "$i" -lt 30 ] || fail "silverbullet did not serve the wiki index"
   sleep 2
 done
+[ "$silverbullet_index" = "$(cat "$scratch_dir/data/wiki/index.md")" ] \
+  || fail "silverbullet did not return the initialized wiki index"
 silverbullet_space_writable=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/space"}}{{.RW}}{{end}}{{end}}' "$project_name-silverbullet-1")
 [ "$silverbullet_space_writable" = false ] || fail "silverbullet wiki mount is not read-only"
 if compose exec -T silverbullet sh -c 'touch /space/.integration-write-check' >/dev/null 2>&1; then
