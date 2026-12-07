@@ -106,7 +106,7 @@ STAGING_PREFIX = ".staging-"
 TRANSCRIPT_DIRECTORY = "recordings"
 
 RENDERER_VERSION = 3
-METADATA_REVIEW = "Audio-Titel oder Herkunft geändert; Wiki-Seite prüfen"
+METADATA_REVIEW = "audio_metadata_review"
 SPEECH_JOB_PREFIX = "audio-generation:"
 
 
@@ -515,6 +515,7 @@ def write_generation_metadata(
     fingerprint: str,
     inventory: dict[str, str],
     speech_results: dict[str, dict[str, str]],
+    job_id: str | None,
 ) -> None:
     metadata = {
         "generation": generation_name,
@@ -523,6 +524,7 @@ def write_generation_metadata(
         "speech_results": speech_results,
         "inventory_fingerprint": inventory_fingerprint(inventory),
         "renderer_version": RENDERER_VERSION,
+        "job_id": job_id,
     }
     atomic_write(
         staging / GENERATION_METADATA_FILENAME,
@@ -695,6 +697,7 @@ def publish_generation(
             anonymizer.fingerprint,
             inventory,
             speech_results,
+            job_id,
         )
         if failed:
             # A generation is all-or-nothing: the last successful generation
@@ -748,18 +751,18 @@ def cycle_idempotency_key(
     return f"{prefix}{digest(json.dumps(inputs, ensure_ascii=False, sort_keys=True))}"
 
 
-def published_matches(
+def matching_publication(
     sanitized: Path,
     anonymizer: TargetedAnonymizer,
     inventory: dict[str, str],
-) -> bool:
-    """Whether the active generation already publishes this exact cycle."""
+) -> PublishedGeneration | None:
+    """Return the active generation if it already publishes this exact cycle."""
     try:
         previous = read_publication(sanitized)
     except (OSError, ValueError):
-        return False
+        return None
     if previous is None or previous.directory != active_generation(sanitized):
-        return False
+        return None
     metadata = previous.metadata
     generation = previous.directory
     if (
@@ -767,32 +770,32 @@ def published_matches(
         or metadata.get("inventory_fingerprint") != inventory_fingerprint(inventory)
         or metadata.get("renderer_version") != RENDERER_VERSION
     ):
-        return False
+        return None
     files = {
         path.relative_to(generation).as_posix(): file_revision(str(path))
         for path in generation.rglob("*")
         if path.is_file() and path != generation / GENERATION_METADATA_FILENAME
     }
     if len(previous.items) != len(files):
-        return False
+        return None
     parsed: dict[str, str] = {}
     for item in previous.items.values():
         frontmatter = item.get("frontmatter")
         if not isinstance(frontmatter, dict):
-            return False
+            return None
         try:
             origin = check_relative_path(frontmatter.get("source_path"))
             relative = transcript_path_of(origin)
         except ValueError:
-            return False
+            return None
         if relative not in files:
-            return False
+            return None
         if item.get("source_path") != source_path_of(generation.name, origin):
-            return False
+            return None
         if item.get("source_sha256", item["source_revision"]) != files[relative]:
-            return False
+            return None
         parsed[relative] = files[relative]
-    return parsed == files
+    return previous if parsed == files else None
 
 
 def record_generation(
@@ -856,12 +859,15 @@ def publish_with_heartbeat(
     return result
 
 
-def supersede_lost_inputs(store: StateStore, current_job_id: str, *, now: int) -> None:
+def supersede_lost_inputs(
+    store: StateStore, current_job_id: str, inventory_key: str, *, now: int
+) -> None:
     for pending in store.pending_jobs("ingest"):
         # A previous speech-dependent job may match a snapshot that returns
         # later. Its key doesn't let us prove that its inventory is obsolete.
         if (
             pending.id == current_job_id
+            or pending.idempotency_key == inventory_key
             or pending.payload.get("provider") != SOURCE_NAME
             or (pending.idempotency_key or "").startswith(SPEECH_JOB_PREFIX)
         ):
@@ -884,9 +890,11 @@ def existing_publication_job(
     options: TranscriptionOptions,
     inventory: dict[str, str],
 ) -> Job | None:
-    job = store.job_by_idempotency_key(cycle_idempotency_key(anonymizer.fingerprint, inventory))
-    if job is not None:
-        return job
+    current_job = store.job_by_idempotency_key(
+        cycle_idempotency_key(anonymizer.fingerprint, inventory)
+    )
+    if current_job is not None and current_job.state == JOB_DEAD:
+        return current_job
     older_jobs = [
         job
         for job in store.unresolved_ingest_jobs(SOURCE_NAME)
@@ -894,7 +902,7 @@ def existing_publication_job(
         and job.payload.get("upstream_files") == len(inventory)
     ]
     if not older_jobs:
-        return None
+        return current_job
 
     previous = read_publication(sanitized)
     producer = previous.metadata.get("speech_identity") if previous is not None else None
@@ -905,15 +913,17 @@ def existing_publication_job(
         for identity in (producer, current)
         if isinstance(identity, str)
     }
-    for candidate in older_jobs:
-        if candidate.idempotency_key in matching_keys:
-            return candidate
-
-    # A later publication doesn't rule out an older job: the original
-    # inventory could have returned with the same recorded file count.
-    if not published_matches(sanitized, anonymizer, inventory):
+    matching = [job for job in older_jobs if job.idempotency_key in matching_keys]
+    for job in matching:
+        if job.state == JOB_DEAD:
+            return job
+    # Neither a newer job nor a later publication proves that an older
+    # speech-dependent key with the same file count is unrelated.
+    if current_job is not None and current_job.state in (JOB_PENDING, JOB_LEASED):
+        raise UncertainAudioJob("current and previous jobs may own the same audio inputs")
+    if len(older_jobs) != 1 or len(matching) != 1:
         raise UncertainAudioJob("an existing audio job may still own the current inputs")
-    return None
+    return matching[0]
 
 
 def process_cycle(
@@ -950,7 +960,7 @@ def process_cycle(
         progress=(lambda: status.enter("inventory", phase_timeout)) if status is not None else None,
     )
     if store is None:
-        if published_matches(sanitized, anonymizer, inventory):
+        if matching_publication(sanitized, anonymizer, inventory) is not None:
             return 0, 0, False
         changed, failed = publish_generation(
             snapshot,
@@ -969,6 +979,7 @@ def process_cycle(
         )
         return changed, failed, False
     lease_seconds = max(interval * 2, 300)
+    inventory_key = cycle_idempotency_key(anonymizer.fingerprint, inventory)
     published: tuple[int, int] | None = None
     publication_started = False
     try:
@@ -987,27 +998,36 @@ def process_cycle(
             job, _ = store.enqueue(
                 "ingest",
                 {"provider": SOURCE_NAME, "upstream_files": len(inventory)},
-                idempotency_key=cycle_idempotency_key(anonymizer.fingerprint, inventory),
+                idempotency_key=inventory_key,
                 now=moment,
             )
-        supersede_lost_inputs(store, job.id, now=moment)
-        if job.state == JOB_SUCCEEDED and published_matches(sanitized, anonymizer, inventory):
-            LOG.info(
-                "Publication inputs unchanged; keeping generation %s",
-                (job.result or {}).get("generation"),
+        supersede_lost_inputs(store, job.id, inventory_key, now=moment)
+        if job.state == JOB_DEAD:
+            LOG.error(
+                "Audio ingest job %s is dead after repeated failures;"
+                " attempts=%s; detailed failure cause is unavailable in job state."
+                " Inspect private audio quarantine reports and speech-worker diagnostics"
+                " (see docs/audio.md); the active generation is unchanged",
+                job.id,
+                job.attempts,
             )
-            return 0, 0, False
-        if job.state in (JOB_DEAD, JOB_SUCCEEDED, JOB_SUPERSEDED):
-            if job.state == JOB_DEAD:
-                LOG.error(
-                    "Audio ingest job %s is dead after repeated failures;"
-                    " attempts=%s; detailed failure cause is unavailable in job state."
-                    " Inspect private audio quarantine reports and speech-worker diagnostics"
-                    " (see docs/audio.md); the active generation is unchanged",
-                    job.id,
-                    job.attempts,
-                )
-                return 0, 1, False
+            return 0, 1, False
+        speech_bound = (job.idempotency_key or "").startswith(SPEECH_JOB_PREFIX)
+        if job.state == JOB_SUCCEEDED or speech_bound:
+            publication = matching_publication(sanitized, anonymizer, inventory)
+            if publication is not None:
+                if job.state == JOB_SUCCEEDED:
+                    LOG.info(
+                        "Publication inputs unchanged; keeping generation %s",
+                        publication.directory.name,
+                    )
+                    return 0, 0, False
+                if publication.metadata.get("job_id") != job.id:
+                    LOG.error(
+                        "Active audio generation does not establish completion of job %s", job.id
+                    )
+                    return 0, 1, False
+        if job.state in (JOB_SUCCEEDED, JOB_SUPERSEDED):
             store.rearm(job.id, now=moment)
         lease = store.claim(
             job.id,
@@ -1020,14 +1040,20 @@ def process_cycle(
                 "Audio ingest job %s is not claimable yet; keeping the active generation", job.id
             )
             return 0, 1, False
-        if published_matches(sanitized, anonymizer, inventory):
+        publication = matching_publication(sanitized, anonymizer, inventory)
+        if publication is not None:
             # A previous cycle published the generation but died before
             # completing the job; record and complete without republishing.
-            generation = active_generation(sanitized)
-            assert generation is not None
-            record_generation(store, sanitized, generation, anonymizer.fingerprint, now=moment)
+            if speech_bound and publication.metadata.get("job_id") != job.id:
+                store.fail(lease.id, error="publication:UncertainAudioJob", now=moment)
+                return 0, 1, False
+            record_generation(
+                store, sanitized, publication.directory, anonymizer.fingerprint, now=moment
+            )
             store.complete(
-                lease.id, result={"generation": generation.name, "changed": 0}, now=moment
+                lease.id,
+                result={"generation": publication.directory.name, "changed": 0},
+                now=moment,
             )
             return 0, 0, False
 

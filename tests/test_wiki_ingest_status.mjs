@@ -117,7 +117,7 @@ test('tracks audio identity through unchanged frontmatter and revocation', async
     await writeManifest(sourceRoot, 'audio', {
       wiki_root: 'audio',
       items: [{ ...audio, source_sha256: OTHER_REVISION, frontmatter: newOrigin }],
-      errors: [{ source_key: sourceKey, error: review }],
+      errors: [{ source_key: sourceKey, error: 'audio_metadata_review' }],
     })
     result = await scan()
     assert.equal(result.summary.current, 1)

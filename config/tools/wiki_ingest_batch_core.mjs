@@ -3,6 +3,7 @@ import { lstat, realpath, rm } from 'node:fs/promises'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import {
+  AUDIO_METADATA_REVIEW,
   parseFrontmatterFields,
   parseManifest,
   scanIngestStatus,
@@ -425,7 +426,9 @@ export async function runIngestBatch(input, worker) {
             throw new IngestFault('source_removed_or_conflicted')
           if (
             fresh.adapters[source.adapter].invalid.some(
-              (item) => item.path === source.wiki_path || item.source_key === source.source_key,
+              (item) =>
+                (source.adapter !== 'audio' || item.code !== AUDIO_METADATA_REVIEW) &&
+                (item.path === source.wiki_path || item.source_key === source.source_key),
             )
           )
             throw new IngestFault('invalid_source_metadata')

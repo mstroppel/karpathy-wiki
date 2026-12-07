@@ -29,7 +29,7 @@
   "errorFields": {
     "source_key": "optional, non-empty source key",
     "path": "optional normalized relative path inside the source root",
-    "error": "required, content-free error description; never source content"
+    "error": "required, content-free error description; never source content. The audio provider may use audio_metadata_review as a review notice. The notice does not block imports for independently new or outdated sources."
   },
   "reservedNames": {
     "manifest.json": "reserved at the root of every source directory; source files with this name are quarantined and never published"

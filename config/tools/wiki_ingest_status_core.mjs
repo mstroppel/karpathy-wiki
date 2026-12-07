@@ -25,6 +25,7 @@ export const REVISION_RE = /^[0-9a-f]{64}$/
 const MANIFEST_CONTRACT = 'karpathy-wiki-provider-manifest'
 export const MANIFEST_VERSION = 1
 export const MANIFEST_FILENAME = 'manifest.json'
+export const AUDIO_METADATA_REVIEW = 'audio_metadata_review'
 export const STATUS_OUTPUT_BUDGET_BYTES = 12 * 1024
 export const RECORD_CHUNK_BYTES = 1536
 
@@ -535,6 +536,7 @@ export async function scanIngestStatus({ sourceRoot, wikiSourceRoot, includeCurr
             result.invalid.push({
               source_key: item.source_key,
               path: wiki_path,
+              code: AUDIO_METADATA_REVIEW,
               error: 'Audio-Herkunft weicht ab; Wiki-Seite prüfen',
             })
           }
@@ -552,10 +554,14 @@ export async function scanIngestStatus({ sourceRoot, wikiSourceRoot, includeCurr
     }
     for (const orphaned of adapter.state.orphaned) result.orphaned.push(orphaned)
     for (const error of adapter.manifest.errors) {
+      const metadataReview = sourceName === 'audio' && error.error === AUDIO_METADATA_REVIEW
       result.invalid.push({
         ...(sourceName === 'audio' && error.source_key ? { source_key: error.source_key } : {}),
+        ...(metadataReview ? { code: AUDIO_METADATA_REVIEW } : {}),
         path: error.path ? path.join(adapter.sourceRoot, error.path) : adapter.sourceRoot,
-        error: error.error,
+        error: metadataReview
+          ? 'Audio-Titel oder Herkunft geändert; Wiki-Seite prüfen'
+          : error.error,
       })
     }
     results[sourceName] = result

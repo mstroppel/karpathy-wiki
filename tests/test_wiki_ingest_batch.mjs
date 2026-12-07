@@ -213,6 +213,39 @@ test('audio batch validates whole files with both manifest digest formats', asyn
   }
 })
 
+test('audio metadata review leaves new and previously outdated sources importable', async (t) => {
+  for (const existing of [false, true]) {
+    await t.test(existing ? 'outdated source' : 'new source', async (t) => {
+      const f = await fixture(t, 1, 'audio')
+      const [item] = f.manifest.items
+      item.claim = { audio_source_id: 'synthetic-recording' }
+      item.frontmatter = {
+        ...item.claim,
+        source_adapter: 'audio',
+        source_path: 'original.mp3',
+        source_revision: item.source_revision,
+      }
+      await f.publish()
+      if (existing) assert.equal((await runIngestBatch(f.opts, f.worker)).ingested, 1)
+
+      const transcript = '[00:00:00-00:00:01] Synthetic source update.\n'
+      const source = `# Redacted title\n\n${transcript}`
+      item.source_revision = sha(transcript)
+      item.source_sha256 = sha(source)
+      item.frontmatter.source_revision = item.source_revision
+      item.frontmatter.source_path = 'redacted.mp3'
+      f.manifest.errors = [{ source_key: item.source_key, error: 'audio_metadata_review' }]
+      await writeFile(path.join(f.opts.sourceRoot, 'audio', item.source_path), source)
+      await f.publish()
+
+      const result = await runIngestBatch(f.opts, f.worker)
+      assert.equal(result.ingested, 1)
+      const [{ state }] = (await f.state(result)).sources
+      assert.equal(state, existing ? 'outdated' : 'new')
+    })
+  }
+})
+
 test('chat and private report share a durable brief with code-owned publication evidence', async (t) => {
   const f = await fixture(t, 1)
   const malicious = {

@@ -694,6 +694,7 @@ class CycleHarness(unittest.TestCase):
         metadata_path = self.active() / publisher.GENERATION_METADATA_FILENAME
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
         metadata.pop("speech_results")
+        metadata.pop("job_id")
         metadata["speech_identity"] = cache.options_key(
             {
                 "worker": cache.current_worker_identity(self.speech_root),
@@ -1510,7 +1511,7 @@ class PublisherOptionsTests(unittest.TestCase):
 
 
 class DurableCycleTests(CycleHarness):
-    def failed_full_hash_job(self, speech_identity: str, *, dead: bool) -> Job:
+    def failed_full_hash_job(self, speech_identity: str, *, dead: bool, now: int = 1000) -> Job:
         inventory = audio_inventory(self.incoming, DEFAULT_LIMITS)
         encoded = json.dumps(
             {
@@ -1525,11 +1526,11 @@ class DurableCycleTests(CycleHarness):
             "ingest",
             {"provider": SOURCE_NAME, "upstream_files": len(inventory)},
             idempotency_key=f"audio-generation:{hashlib.sha256(encoded).hexdigest()}",
-            now=1000,
+            now=now,
         )
-        lease = self.store.claim(job.id, "old-audio-worker", now=1000)
+        lease = self.store.claim(job.id, "old-audio-worker", now=now)
         assert lease is not None
-        return self.store.fail(lease.id, "quarantined:1", max_attempts=1 if dead else 5, now=1000)
+        return self.store.fail(lease.id, "quarantined:1", max_attempts=1 if dead else 5, now=now)
 
     def test_existing_pending_job_keeps_its_backoff_and_resumes_with_the_same_id(self):
         from karpathy_wiki_ingest_audio import publisher
@@ -1603,6 +1604,53 @@ class DurableCycleTests(CycleHarness):
             anonymizer().fingerprint, audio_inventory(self.incoming, DEFAULT_LIMITS)
         )
         self.assertIsNone(self.store.job_by_idempotency_key(key))
+
+    def test_dead_legacy_job_blocks_newer_matching_jobs(self):
+        from karpathy_wiki_ingest_audio import publisher
+        from karpathy_wiki_speech import cache
+
+        write_recording(self.incoming, "first.mp3", b"earlier inventory")
+        self.assertEqual(self.cycle(), (1, 0, False))
+        metadata = self.use_full_hash_publication()
+        write_recording(self.incoming, "first.mp3", b"failed inventory")
+        dead = self.failed_full_hash_job(metadata["speech_identity"], dead=True)
+        self.pipeline = TranscriptionOptions(model="updated-worker")
+        self.announce_worker()
+        worker = cache.current_worker_identity(self.speech_root)
+        identity = cache.options_key({"worker": worker, "language": None, "diarize": False})
+        pending = self.failed_full_hash_job(identity, dead=False, now=1100)
+
+        with mock.patch.object(publisher, "publish_generation") as publish:
+            self.assertEqual(self.cycle(now=2000), (0, 1, False))
+            key = cycle_idempotency_key(
+                anonymizer().fingerprint, audio_inventory(self.incoming, DEFAULT_LIMITS)
+            )
+            current, _ = self.store.enqueue(
+                "ingest",
+                {"provider": SOURCE_NAME, "upstream_files": 1},
+                idempotency_key=key,
+                now=2100,
+            )
+            self.assertEqual(self.cycle(now=2200), (0, 1, False))
+        publish.assert_not_called()
+        for job in (dead, pending, current):
+            self.assertEqual(self.store.job(job.id), job)
+
+    def test_matching_publication_does_not_close_or_hide_an_old_pending_failure(self):
+        from karpathy_wiki_ingest_audio import publisher
+
+        write_recording(self.incoming, "first.mp3")
+        self.assertEqual(self.cycle(), (1, 0, False))
+        metadata = self.use_full_hash_publication()
+        unproven = self.failed_full_hash_job("unknown-identity", dead=False)
+        with mock.patch.object(publisher, "publish_generation") as publish:
+            self.assertEqual(self.cycle(now=2000), (0, 1, False))
+            self.assertEqual(self.store.job(unproven.id), unproven)
+            self.store.supersede(unproven.id, now=2100)
+            matched = self.failed_full_hash_job(metadata["speech_identity"], dead=False, now=2200)
+            self.assertEqual(self.cycle(now=2300), (0, 1, False))
+            self.assertEqual(self.store.job(matched.id), matched)
+        publish.assert_not_called()
 
     def test_worker_change_during_request_keeps_previous_generation(self):
         from karpathy_wiki_ingest_audio import publisher
