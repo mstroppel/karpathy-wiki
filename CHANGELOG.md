@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- SilverBullet 3 serves the existing read-only wiki directly instead of opening
+  the multi-space setup wizard.
 - Paperless document revisions now depend on sanitized output rather than the
   global redaction fingerprint. Redaction changes still recheck every selected
   original locally, but unrelated rules no longer schedule unchanged documents
