@@ -191,12 +191,11 @@ those formats fail content-free in this mode.
 ### Processing identity and paid requests
 
 Backend, model, endpoint, and the timestamp granularity are output-affecting
-and therefore part of the worker's processing identity. Switching between
-the local and the hosted backend, or between hosted models, reprocesses
-unchanged recordings and never mixes cache results from different
-configurations. Unchanged work replays from the private cache without
-another paid request; delete `DATA_ROOT/speech/cache` only when you accept
-re-transcription cost.
+and therefore part of the worker's processing identity. Changes to the
+worker, backend, model, language, or speaker recognition apply to new or
+bytewise changed recordings. A suitable cache result can satisfy a new
+request. An unchanged published recording keeps its accepted transcript,
+including the original processing provenance, without another paid request.
 
 ### Failures
 
@@ -395,18 +394,31 @@ or text (see [diagnostics](#quarantine-and-dead-job-diagnostics)).
 Raw audio and unredacted transcripts stay there — with the opt-in
 hosted backend, staged recordings in `speech/recordings` are additionally
 uploaded to the configured transcription service before redaction (see
-above). Deleting
-`speech/cache` only costs re-transcription; deleting
-`state/audio-identity` would re-identify every recording (do not).
+above). Retain `speech/cache` for future exports and redaction changes;
+retain `state/audio-identity` to keep existing source IDs.
 
 To recover manually, delete every entry of `sources/audio/generations`
 except the directory `current` resolves to, then restart the service. The
 names `manifest.json`, `current`, `generations`, and `.generation.json`
 are reserved inside `sources/audio`.
 
-Generation metadata stores only an inventory fingerprint, never the original
+Generation metadata stores fingerprints and cache references rather than original
 recording paths. Removal revocations remain in subsequent manifests until the
 same source becomes live again, so delayed wiki ingestion still sees removals.
+
+Update the audio provider, `audio-speech`, and wiki ingest together, keeping
+the active generation, manifest, and private cache. Existing manifests remain
+readable. On the next export, an unchanged rendered transcript keeps its
+published wiki revision, including when that revision was originally a full
+file hash. New exports separately publish `source_sha256` for full file
+verification. Text, visible timestamps, and speaker labels determine whether
+the transcript has changed. Changes only to the redacted title or origin
+produce a review notice in ingest status rather than an automatic re-import.
+
+If an accepted cache result is missing, corrupt, or cannot be identified
+unambiguously during an export, the provider reports
+`PublishedSpeechUnavailable` and leaves the last successful generation
+active without requesting another transcription for that recording.
 
 ## Speech worker
 
@@ -416,16 +428,16 @@ never WebDAV credentials, redactions, or the wiki. In hosted mode it is also
 the only container that sees the Mistral API secret. It polls
 `speech/requests`, transcribes, and writes structured results into
 `speech/cache`; providers replay identical work from that cache, keyed by
-audio SHA-256 plus the full processing key (a changed worker image
-supersedes older results automatically).
+audio SHA-256 plus the full processing key. Results produced by different
+workers keep their own cache identities.
 
 Before processing requests, the worker announces its identity in
 `speech/worker-identity.json`. The identity covers the backend, model,
 device, compute type, endpoint, limits, installed runtime, speech code, and
-a build-time image stamp — never the API key. Providers accept only matching
-cache entries and include this identity in durable publication jobs, so
-configuration changes reprocess unchanged recordings too. A worker change
-during publication aborts that generation for retry. Start the worker before
+a build-time image stamp — never the API key. Cache misses use the active worker;
+a worker change during a request aborts that publication for retry. Durable
+audio publication jobs are keyed by inventory and redaction inputs, so changing
+the worker does not reset a failed job's retry state. Start the worker before
 running a one-shot provider.
 
 CI runs the fake backend by setting

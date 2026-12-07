@@ -60,6 +60,10 @@ async function sourceBytes(source, { sourceRoot, wikiRoot }) {
   if (!item) throw new IngestFault('source_removed_or_revoked')
   if (
     item.source_revision !== source.source_revision ||
+    (source.adapter === 'audio' &&
+      ((item.source_sha256 ?? item.source_revision) !==
+        (source.source_sha256 ?? source.source_revision) ||
+        path.join(sourceRoot, source.adapter, item.source_path) !== source.source_path)) ||
     path.join(wikiRoot, 'sources', item.wiki_path) !== source.wiki_path ||
     !isDeepStrictEqual(item.frontmatter, source.frontmatter)
   )
@@ -77,7 +81,8 @@ async function sourceBytes(source, { sourceRoot, wikiRoot }) {
       )
     )
       throw new IngestFault('paperless_metadata_mismatch')
-  } else if (hash !== source.source_revision) throw new IngestFault('source_revision_mismatch')
+  } else if (!(source.adapter === 'audio' && item.source_sha256) && hash !== source.source_revision)
+    throw new IngestFault('source_revision_mismatch')
   return bytes
 }
 

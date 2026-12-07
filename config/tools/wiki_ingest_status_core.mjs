@@ -5,8 +5,8 @@ import { setTimeout as delay } from 'node:timers/promises'
 // Generic ingest status scanner. It consumes only the versioned provider
 // manifest (contracts/provider-manifest/v1/contract.json) written by every
 // ingest cycle into its sanitized source root, plus the wiki source pages.
-// It contains no provider-specific code: adding a provider never requires
-// changing this tool, only writing a manifest.
+// Audio with a separate digest may update its redacted origin independently
+// of the wiki revision.
 
 export const RESULT_NAMES = [
   'new',
@@ -455,9 +455,17 @@ export async function scanIngestStatus({ sourceRoot, wikiSourceRoot, includeCurr
       })
       continue
     }
-    const mismatch = Object.entries(item.frontmatter).find(
-      ([name, value]) => name !== 'source_revision' && String(fields[name]) !== String(value),
-    )
+    const splitAudioRevision = owner.manifest.source === 'audio' && item.source_sha256
+    const mismatch = Object.entries(item.frontmatter).find(([name, value]) => {
+      if (name === 'source_revision' || String(fields[name]) === String(value)) return false
+      if (!splitAudioRevision || name !== 'source_path') return true
+      try {
+        checkRelativePath(fields[name])
+        return false
+      } catch {
+        return true
+      }
+    })
     if (mismatch) {
       owner.state.invalid.push({
         source_key: item.source_key,
@@ -487,6 +495,9 @@ export async function scanIngestStatus({ sourceRoot, wikiSourceRoot, includeCurr
         source_key: item.source_key,
         source_path,
         source_revision: item.source_revision,
+        ...(sourceName === 'audio' && item.source_sha256
+          ? { source_sha256: item.source_sha256 }
+          : {}),
         wiki_path,
         frontmatter: item.frontmatter,
       }
@@ -523,6 +534,7 @@ export async function scanIngestStatus({ sourceRoot, wikiSourceRoot, includeCurr
     for (const orphaned of adapter.state.orphaned) result.orphaned.push(orphaned)
     for (const error of adapter.manifest.errors) {
       result.invalid.push({
+        ...(sourceName === 'audio' && error.source_key ? { source_key: error.source_key } : {}),
         path: error.path ? path.join(adapter.sourceRoot, error.path) : adapter.sourceRoot,
         error: error.error,
       })

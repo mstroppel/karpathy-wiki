@@ -180,6 +180,39 @@ async function fixture(t, count = 3, adapter = 'webdav') {
   return { opts, git, manifest, publish, worker, state }
 }
 
+test('audio batch validates whole files with both manifest digest formats', async (t) => {
+  for (const mode of ['original full hash', 'separate digest', 'changed metadata during import']) {
+    await t.test(mode, async (t) => {
+      const f = await fixture(t, 1, 'audio')
+      const [item] = f.manifest.items
+      const sourcePath = path.join(f.opts.sourceRoot, 'audio', item.source_path)
+      const transcript = '[00:00:00-00:00:01] Synthetic source.\n'
+      const source = `# Published title\n\n${transcript}`
+      await writeFile(sourcePath, source)
+      if (mode === 'original full hash') {
+        item.source_revision = sha(source)
+      } else {
+        item.source_revision = sha(transcript)
+        item.source_sha256 = sha(source)
+      }
+      item.frontmatter.source_revision = item.source_revision
+      await f.publish()
+      const result = await runIngestBatch(f.opts, async (batch) => {
+        if (mode === 'changed metadata during import') {
+          await writeFile(sourcePath, source.replace('Published title', 'Changed title'))
+        }
+        return f.worker(batch)
+      })
+      if (mode === 'changed metadata during import') {
+        assert.equal(result.ingested, 0)
+        assert.equal((await f.state(result)).sources[0].blocker, 'source_digest_mismatch')
+      } else {
+        assert.equal(result.ingested, 1)
+      }
+    })
+  }
+})
+
 test('chat and private report share a durable brief with code-owned publication evidence', async (t) => {
   const f = await fixture(t, 1)
   const malicious = {

@@ -332,7 +332,7 @@ class StartupTests(unittest.TestCase):
         store = StateStore.open(self.settings.state_path)
         self.addCleanup(store.close)
         with patch.object(publisher, "audio_inventory") as inventory:
-            publisher.restore_current_failure(store, self.settings, Mock(), Mock(), Mock(), Mock())
+            publisher.restore_current_failure(store, self.settings, Mock(), Mock(), Mock())
         inventory.assert_not_called()
 
     def test_unreadable_failure_state_stays_unhealthy_during_sync(self):
@@ -364,10 +364,7 @@ class StartupTests(unittest.TestCase):
 
     def test_restart_restores_only_current_unresolved_failures_before_sync(self):
         anonymizer = publisher.TargetedAnonymizer.from_file(self.settings.redactions)
-        identity = publisher.requested_options_identity(
-            publisher.speech_options(), self.settings.speech_root
-        )
-        key = publisher.cycle_idempotency_key(anonymizer.fingerprint, {}, identity)
+        key = publisher.cycle_idempotency_key(anonymizer.fingerprint, {})
         assert self.settings.state_path is not None
         for state in ("dead", "pending", "leased", "succeeded", "superseded", "historical"):
             with self.subTest(state=state):
@@ -386,10 +383,8 @@ class StartupTests(unittest.TestCase):
                     elif state == "leased":
                         store.claim(job.id, "retry", now=int(publisher.time.time()) + 61)
                     elif state == "historical":
-                        # Same local inputs, but failure belongs to an old speech identity.
-                        (self.settings.speech_root / "worker-identity.json").write_text(
-                            json.dumps({"identity": "b" * 64})
-                        )
+                        # The failed inventory no longer matches the snapshot.
+                        (self.settings.incoming / "new.mp3").write_bytes(b"new recording")
                 store.close()
 
                 def sync(*args, state=state, **kwargs):

@@ -19,6 +19,14 @@ from karpathy_wiki_speech.types import Segment
 SOURCE_FORMAT_VERSION = 1
 
 
+def rendered_title_and_transcript(document: str) -> tuple[str, str]:
+    """Read the heading and final block of the published audio Markdown."""
+    blocks = document.split("\n\n", 5)
+    if len(blocks) != 6 or not blocks[1].startswith("# "):
+        raise ValueError("published transcript does not have the audio document format")
+    return blocks[1], blocks[-1]
+
+
 def format_timestamp(ms: int) -> str:
     """``00:01:23`` style timestamp; hours are included, never dropped."""
     total_seconds = max(ms, 0) // 1000
