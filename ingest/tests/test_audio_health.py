@@ -332,7 +332,7 @@ class StartupTests(unittest.TestCase):
         store = StateStore.open(self.settings.state_path)
         self.addCleanup(store.close)
         with patch.object(publisher, "audio_inventory") as inventory:
-            publisher.restore_current_failure(store, self.settings, Mock(), Mock(), Mock())
+            publisher.restore_current_failure(store, self.settings, Mock(), Mock(), Mock(), Mock())
         inventory.assert_not_called()
 
     def test_unreadable_failure_state_stays_unhealthy_during_sync(self):

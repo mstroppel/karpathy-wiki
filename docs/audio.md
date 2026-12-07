@@ -420,6 +420,12 @@ unambiguously during an export, the provider reports
 `PublishedSpeechUnavailable` and leaves the last successful generation
 active without requesting another transcription for that recording.
 
+Existing unfinished jobs are reused when their recorded key identifies the
+current inputs. If an unresolved job could belong to the same inputs but
+its key cannot be identified, the provider leaves it and the active
+generation unchanged and logs the ambiguity. Finish or diagnose unresolved
+audio work before updating to avoid an ambiguous backlog.
+
 ## Speech worker
 
 The `audio-speech` service (`karpathy-wiki-ingest-speech` image) owns the

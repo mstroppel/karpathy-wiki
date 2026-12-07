@@ -212,6 +212,8 @@ export function parseManifest(sourceName, value) {
     validateJsonValue(frontmatter)
     if (frontmatter.source_revision !== item.source_revision)
       throw new Error(`${source_key}: Frontmatter-Revision weicht ab`)
+    if (sourceName === 'audio' && item.source_sha256 && Object.hasOwn(frontmatter, 'source_path'))
+      checkRelativePath(frontmatter.source_path, `${source_key}: Audio-Herkunft`)
     const claim = checkClaim(item.claim, source_key)
     const identifier = claimKey(claim)
     if (seenClaims.has(identifier))
@@ -475,7 +477,13 @@ export async function scanIngestStatus({ sourceRoot, wikiSourceRoot, includeCurr
       continue
     }
     const pending = owner.state.pending.get(item.source_key) ?? []
-    pending.push({ pagePath, source_revision: fields.source_revision })
+    pending.push({
+      pagePath,
+      source_revision: fields.source_revision,
+      originChanged: Boolean(
+        splitAudioRevision && fields.source_path !== item.frontmatter.source_path,
+      ),
+    })
     owner.state.pending.set(item.source_key, pending)
   }
 
@@ -518,8 +526,19 @@ export async function scanIngestStatus({ sourceRoot, wikiSourceRoot, includeCurr
         })
       } else if (pages.length === 1 && pages[0].pagePath === wiki_path) {
         const page = pages[0]
-        if (page.source_revision === item.source_revision) result.current.push(base)
-        else result.outdated.push({ ...base, wiki_revision: page.source_revision })
+        if (page.source_revision === item.source_revision) {
+          result.current.push(base)
+          if (
+            page.originChanged &&
+            !adapter.manifest.errors.some((error) => error.source_key === item.source_key)
+          ) {
+            result.invalid.push({
+              source_key: item.source_key,
+              path: wiki_path,
+              error: 'Audio-Herkunft weicht ab; Wiki-Seite prüfen',
+            })
+          }
+        } else result.outdated.push({ ...base, wiki_revision: page.source_revision })
       } else {
         result.new.push(base)
       }

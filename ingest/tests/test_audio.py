@@ -18,7 +18,7 @@ from unittest import mock
 
 from karpathy_wiki_ingest.manifest import validate_manifest
 from karpathy_wiki_ingest.shared import TargetedAnonymizer
-from karpathy_wiki_ingest.state import JOB_SUCCEEDED, StateStore
+from karpathy_wiki_ingest.state import JOB_SUCCEEDED, Job, StateStore
 from karpathy_wiki_ingest_audio import Settings
 from karpathy_wiki_ingest_audio.identity import load_mapping, resolve_identity
 from karpathy_wiki_ingest_audio.publisher import (
@@ -681,6 +681,29 @@ class CycleHarness(unittest.TestCase):
         self.assertTrue(sources, "no published recording")
         return sources[-1].read_text(encoding="utf-8")
 
+    def use_full_hash_publication(self) -> dict[str, Any]:
+        """Represent the synthetic active publication as produced before split revisions."""
+        from karpathy_wiki_ingest_audio import publisher
+        from karpathy_wiki_speech import cache
+
+        manifest = self.manifest()
+        for item in manifest["items"]:
+            revision = item.pop("source_sha256")
+            item["source_revision"] = item["frontmatter"]["source_revision"] = revision
+        (self.sanitized / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        metadata_path = self.active() / publisher.GENERATION_METADATA_FILENAME
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        metadata.pop("speech_results")
+        metadata["speech_identity"] = cache.options_key(
+            {
+                "worker": cache.current_worker_identity(self.speech_root),
+                "language": None,
+                "diarize": False,
+            }
+        )
+        metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+        return metadata
+
 
 class DaemonSchedulingTests(CycleHarness):
     def test_short_interval_waits_for_transcription_and_reuses_completed_work(self):
@@ -1091,6 +1114,51 @@ class IdentityStabilityTests(CycleHarness):
 
 
 class FailureTests(CycleHarness):
+    def test_full_hash_publication_refuses_later_cache_result_from_same_second(self):
+        from karpathy_wiki_ingest_audio import publisher
+        from karpathy_wiki_speech import cache
+
+        write_recording(self.incoming, "ok.mp3")
+        self.assertEqual(self.cycle(), (1, 0, False))
+        generation = self.active()
+        metadata = self.use_full_hash_publication()
+        manifest = self.manifest()
+        [item] = manifest["items"]
+        document = self.sanitized / item["source_path"]
+        published_at_ns = metadata["created_at"] * 1_000_000_000 + 100_000_000
+        os.utime(document, ns=(published_at_ns, published_at_ns))
+        sha = audio_digest()
+        original = publisher.load_result(self.speech_root, sha, TranscriptionOptions())
+        assert original is not None and original.cache_identity is not None
+        cache.cache_result_path(self.speech_root, original.cache_identity).unlink()
+        cache.cache_index_path(self.speech_root, sha).unlink()
+        tag = cache.current_worker_identity(self.speech_root)
+        assert tag is not None
+        later = TranscriptionResult(
+            [Segment(0, 1000, "Different transcript")],
+            original.language,
+            original.backend,
+            original.model,
+        )
+        with mock.patch.object(
+            speech_worker.time, "time", return_value=metadata["created_at"] + 0.2
+        ):
+            speech_worker.write_result(self.speech_root, sha, self.pipeline, later, tag)
+        result = publisher.load_result(self.speech_root, sha, TranscriptionOptions())
+        assert result is not None and result.cache_identity is not None
+        result_path = cache.cache_result_path(self.speech_root, result.cache_identity)
+        result_written_at_ns = published_at_ns + 100_000_000
+        os.utime(result_path, ns=(result_written_at_ns, result_written_at_ns))
+
+        rotated = TargetedAnonymizer.from_config(
+            {"people": [{"replacement": "[AUTOR]", "values": ["Max Mustermann"]}]}
+        )
+        with mock.patch.object(publisher, "ensure_requested") as request:
+            self.assertEqual(self.cycle(anonymizer_instance=rotated), (0, 1, False))
+        request.assert_not_called()
+        self.assertEqual(self.active(), generation)
+        self.assertEqual(self.manifest(), manifest)
+
     def test_unavailable_accepted_cache_fails_closed_even_when_another_result_exists(self):
         from karpathy_wiki_ingest_audio import publisher
         from karpathy_wiki_speech import cache
@@ -1442,6 +1510,71 @@ class PublisherOptionsTests(unittest.TestCase):
 
 
 class DurableCycleTests(CycleHarness):
+    def failed_full_hash_job(self, speech_identity: str, *, dead: bool) -> Job:
+        inventory = audio_inventory(self.incoming, DEFAULT_LIMITS)
+        encoded = json.dumps(
+            {
+                "fingerprint": anonymizer().fingerprint,
+                "inventory": inventory,
+                "speech": speech_identity,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        ).encode()
+        job, _ = self.store.enqueue(
+            "ingest",
+            {"provider": SOURCE_NAME, "upstream_files": len(inventory)},
+            idempotency_key=f"audio-generation:{hashlib.sha256(encoded).hexdigest()}",
+            now=1000,
+        )
+        lease = self.store.claim(job.id, "old-audio-worker", now=1000)
+        assert lease is not None
+        return self.store.fail(lease.id, "quarantined:1", max_attempts=1 if dead else 5, now=1000)
+
+    def test_existing_pending_job_keeps_its_backoff_and_resumes_with_the_same_id(self):
+        from karpathy_wiki_ingest_audio import publisher
+
+        write_recording(self.incoming, "first.mp3")
+        self.assertEqual(self.cycle(), (1, 0, False))
+        metadata = self.use_full_hash_publication()
+        write_recording(self.incoming, "new.mp3", b"new recording")
+        existing = self.failed_full_hash_job(metadata["speech_identity"], dead=False)
+        self.pipeline = TranscriptionOptions(model="updated-worker")
+        self.announce_worker()
+        options = TranscriptionOptions(language="de", diarize=True)
+        with mock.patch.object(publisher, "publish_generation") as publish:
+            self.assertEqual(
+                self.cycle(options=options, now=existing.next_attempt_at - 1), (0, 1, False)
+            )
+        publish.assert_not_called()
+        self.assertEqual(self.store.job(existing.id), existing)
+        self.assertEqual(self.cycle(options=options, now=existing.next_attempt_at), (1, 0, False))
+        finished = self.store.job(existing.id)
+        self.assertEqual(finished.state, JOB_SUCCEEDED)
+        self.assertEqual(finished.attempts, existing.attempts + 1)
+
+    def test_existing_dead_job_is_not_rearmed_with_or_without_a_proven_key(self):
+        from karpathy_wiki_ingest_audio import publisher
+        from karpathy_wiki_speech import cache
+
+        write_recording(self.incoming, "first.mp3")
+        worker = cache.current_worker_identity(self.speech_root)
+        speech_identity = cache.options_key({"worker": worker, "language": None, "diarize": False})
+        existing = self.failed_full_hash_job(speech_identity, dead=True)
+        with mock.patch.object(publisher, "publish_generation") as publish:
+            self.assertEqual(self.cycle(now=2000), (0, 1, False))
+            self.pipeline = TranscriptionOptions(model="updated-worker")
+            self.announce_worker()
+            self.assertEqual(
+                self.cycle(options=TranscriptionOptions(language="de"), now=3000), (0, 1, False)
+            )
+        publish.assert_not_called()
+        self.assertEqual(self.store.job(existing.id), existing)
+        key = cycle_idempotency_key(
+            anonymizer().fingerprint, audio_inventory(self.incoming, DEFAULT_LIMITS)
+        )
+        self.assertIsNone(self.store.job_by_idempotency_key(key))
+
     def test_worker_change_during_request_keeps_previous_generation(self):
         from karpathy_wiki_ingest_audio import publisher
 
@@ -1463,7 +1596,6 @@ class DurableCycleTests(CycleHarness):
 
     def test_worker_and_options_change_preserves_old_full_hash_revision_on_export(self):
         from karpathy_wiki_ingest_audio import publisher
-        from karpathy_wiki_speech import cache
         from karpathy_wiki_speech.types import result_identity
 
         write_recording(self.incoming, "meeting.mp3")
@@ -1473,22 +1605,9 @@ class DurableCycleTests(CycleHarness):
         ):
             self.assertEqual(self.cycle(), (1, 0, False))
         first = self.active()
-        old_manifest = self.manifest()
-        item = old_manifest["items"][0]
-        old_revision = item.pop("source_sha256")
-        item["source_revision"] = item["frontmatter"]["source_revision"] = old_revision
-        (self.sanitized / "manifest.json").write_text(json.dumps(old_manifest), encoding="utf-8")
-        metadata_path = first / publisher.GENERATION_METADATA_FILENAME
-        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-        metadata.pop("speech_results")
-        metadata["speech_identity"] = cache.options_key(
-            {
-                "worker": cache.current_worker_identity(self.speech_root),
-                "language": None,
-                "diarize": False,
-            }
-        )
-        metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+        self.use_full_hash_publication()
+        [item] = self.manifest()["items"]
+        old_revision = item["source_revision"]
 
         self.pipeline = TranscriptionOptions(model="scripted-2")
         self.transcripts[audio_digest()] = [Segment(0, 1000, "Updated transcript")]

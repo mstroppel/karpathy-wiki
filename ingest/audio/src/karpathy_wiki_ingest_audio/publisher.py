@@ -58,8 +58,11 @@ from karpathy_wiki_ingest.shared import (
 )
 from karpathy_wiki_ingest.state import (
     JOB_DEAD,
+    JOB_LEASED,
+    JOB_PENDING,
     JOB_SUCCEEDED,
     JOB_SUPERSEDED,
+    Job,
     StateError,
     StateStore,
 )
@@ -78,10 +81,11 @@ from karpathy_wiki_ingest_audio.speech_client import (
     ensure_requested,
     load_published_result,
     load_result,
+    requested_options,
     stage_recording,
     wait_for_worker,
 )
-from karpathy_wiki_speech.cache import current_worker_identity
+from karpathy_wiki_speech.cache import current_worker_identity, options_key
 from karpathy_wiki_speech.liveness import Liveness, positive_seconds
 from karpathy_wiki_speech.types import (
     DEFAULT_LIMITS,
@@ -160,14 +164,16 @@ class PublishedGeneration:
     metadata_reviews: set[str]
     revoked: set[str]
 
-    def document(self, item: dict[str, Any]) -> str:
+    def document(self, item: dict[str, Any]) -> tuple[str, int]:
         origin = item["frontmatter"].get("source_path")
         if item["source_path"] != source_path_of(self.directory.name, origin):
             raise ValueError("audio manifest does not describe the active generation")
-        data = (self.directory / transcript_path_of(origin)).read_bytes()
+        with (self.directory / transcript_path_of(origin)).open("rb") as stream:
+            data = stream.read()
+            written_at_ns = os.fstat(stream.fileno()).st_mtime_ns
         if hashlib.sha256(data).hexdigest() != item.get("source_sha256", item["source_revision"]):
             raise ValueError("published audio document digest does not match the manifest")
-        return data.decode("utf-8")
+        return data.decode("utf-8"), written_at_ns
 
 
 def digest(text: str) -> str:
@@ -295,6 +301,7 @@ def published_result(
     previous: PublishedGeneration,
     work: SourceWork,
     document: str,
+    document_written_at_ns: int,
     speech_root: Path,
 ) -> TranscriptionResult | None:
     """Return the accepted result or identify a genuinely changed recording."""
@@ -335,6 +342,7 @@ def published_result(
         published_options=options,
         published_speech_identity=previous.metadata.get("speech_identity"),
         published_at=previous.metadata.get("created_at"),
+        document_written_at_ns=document_written_at_ns,
     )
 
 
@@ -388,8 +396,10 @@ def sanitize_into_generation(
             prior_document = None
             accepted = None
             if previous is not None and prior is not None:
-                prior_document = previous.document(prior)
-                accepted = published_result(previous, work, prior_document, speech_root)
+                prior_document, written_at_ns = previous.document(prior)
+                accepted = published_result(
+                    previous, work, prior_document, written_at_ns, speech_root
+                )
             result = accepted
             if result is None:
                 if status is not None:
@@ -724,17 +734,17 @@ def publish_generation(
 def cycle_idempotency_key(
     fingerprint: str,
     inventory: dict[str, str],
+    *,
+    speech_identity: str | None = None,
 ) -> str:
     """Stable identity of a cycle: upstream revisions and redactions."""
-    encoded = json.dumps(
-        {
-            "fingerprint": fingerprint,
-            "inventory": inventory,
-        },
-        ensure_ascii=False,
-        sort_keys=True,
-    ).encode("utf-8")
-    return f"audio-generation:{hashlib.sha256(encoded).hexdigest()}"
+    inputs: dict[str, object] = {"fingerprint": fingerprint, "inventory": inventory}
+    prefix = "audio-publication"
+    if speech_identity is not None:
+        # Reproduce an existing key for lookup only. New jobs never bind the worker.
+        inputs["speech"] = speech_identity
+        prefix = "audio-generation"
+    return f"{prefix}:{digest(json.dumps(inputs, ensure_ascii=False, sort_keys=True))}"
 
 
 def published_matches(
@@ -855,6 +865,55 @@ def supersede_lost_inputs(store: StateStore, current_job_id: str, *, now: int) -
         )
 
 
+class UncertainAudioJob(RuntimeError):
+    """The snapshot may already have an unresolved job under an unknown speech identity."""
+
+
+def existing_publication_job(
+    store: StateStore,
+    sanitized: Path,
+    speech_root: Path,
+    anonymizer: TargetedAnonymizer,
+    options: TranscriptionOptions,
+    inventory: dict[str, str],
+) -> Job | None:
+    job = store.job_by_idempotency_key(cycle_idempotency_key(anonymizer.fingerprint, inventory))
+    if job is not None:
+        return job
+    older_jobs = [
+        job
+        for job in store.unresolved_ingest_jobs(SOURCE_NAME)
+        if (job.idempotency_key or "").startswith("audio-generation:")
+        and job.payload.get("upstream_files") == len(inventory)
+    ]
+    if not older_jobs:
+        return None
+
+    previous = read_publication(sanitized)
+    producer = previous.metadata.get("speech_identity") if previous is not None else None
+    worker = current_worker_identity(speech_root)
+    current = options_key({**requested_options(options), "worker": worker}) if worker else None
+    matching_keys = {
+        cycle_idempotency_key(anonymizer.fingerprint, inventory, speech_identity=identity)
+        for identity in (producer, current)
+        if isinstance(identity, str)
+    }
+    for candidate in older_jobs:
+        if candidate.idempotency_key in matching_keys:
+            return candidate
+
+    # Older jobs did not record their inventory or speech identity separately.
+    # A same-size job newer than the last publication could still own these
+    # inputs. Leave it intact instead of resetting attempts or submitting work.
+    last_publication = previous.metadata.get("created_at") if previous is not None else None
+    if any(
+        not isinstance(last_publication, int) or job.updated_at >= last_publication
+        for job in older_jobs
+    ) and not published_matches(sanitized, anonymizer, inventory):
+        raise UncertainAudioJob("an existing audio job may still own the current inputs")
+    return None
+
+
 def process_cycle(
     snapshot: Path,
     sanitized: Path,
@@ -907,18 +966,28 @@ def process_cycle(
             phase_timeout=phase_timeout,
         )
         return changed, failed, False
-    key = cycle_idempotency_key(anonymizer.fingerprint, inventory)
     lease_seconds = max(interval * 2, 300)
     published: tuple[int, int] | None = None
     publication_started = False
     try:
         store.expire_leases(now=moment)
-        job, _ = store.enqueue(
-            "ingest",
-            {"provider": SOURCE_NAME, "upstream_files": len(inventory)},
-            idempotency_key=key,
-            now=moment,
-        )
+        try:
+            job = existing_publication_job(
+                store, sanitized, speech_root, anonymizer, options, inventory
+            )
+        except UncertainAudioJob:
+            LOG.error(
+                "Could not identify the inputs of an existing audio job;"
+                " keeping the active generation and retry state (see docs/audio.md)"
+            )
+            return 0, 1, False
+        if job is None:
+            job, _ = store.enqueue(
+                "ingest",
+                {"provider": SOURCE_NAME, "upstream_files": len(inventory)},
+                idempotency_key=cycle_idempotency_key(anonymizer.fingerprint, inventory),
+                now=moment,
+            )
         supersede_lost_inputs(store, job.id, now=moment)
         if job.state == JOB_SUCCEEDED and published_matches(sanitized, anonymizer, inventory):
             LOG.info(
@@ -1046,6 +1115,7 @@ def restore_current_failure(
     store: StateStore,
     environment: Settings,
     anonymizer: TargetedAnonymizer,
+    options: TranscriptionOptions,
     limits: TranscriptionLimits,
     status: Liveness,
 ) -> None:
@@ -1060,11 +1130,16 @@ def restore_current_failure(
         limits,
         progress=lambda: status.enter("inventory", environment.phase_timeout),
     )
-    key = cycle_idempotency_key(anonymizer.fingerprint, inventory)
-    job = store.job_by_idempotency_key(key)
+    try:
+        job = existing_publication_job(
+            store, environment.sanitized, environment.speech_root, anonymizer, options, inventory
+        )
+    except UncertainAudioJob:
+        status.fail()
+        return
     if job is not None and (
         job.state == JOB_DEAD
-        or (job.state not in (JOB_SUCCEEDED, JOB_SUPERSEDED) and job.last_error is not None)
+        or (job.state in (JOB_PENDING, JOB_LEASED) and job.last_error is not None)
     ):
         status.fail()
 
@@ -1107,7 +1182,9 @@ def run(once: bool) -> None:
                 wait_for_worker(environment.speech_root)
                 if store is not None:
                     try:
-                        restore_current_failure(store, environment, anonymizer, limits, status)
+                        restore_current_failure(
+                            store, environment, anonymizer, options, limits, status
+                        )
                     except sqlite3.Error:
                         status.fail()
                         store_failed = True

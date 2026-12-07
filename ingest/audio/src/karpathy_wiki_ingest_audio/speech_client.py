@@ -82,6 +82,7 @@ def load_published_result(
     published_options: dict[str, object],
     published_speech_identity: object,
     published_at: object,
+    document_written_at_ns: int,
 ) -> TranscriptionResult:
     """Resolve the accepted result without consulting the active worker."""
     entries = load_index(speech_root, audio_sha256)
@@ -105,7 +106,14 @@ def load_published_result(
             and recorded <= published_at
         ]
     if len(matches) == 1:
-        result = load_indexed_result(speech_root, audio_sha256, matches[0])
+        result = load_indexed_result(
+            speech_root,
+            audio_sha256,
+            matches[0],
+            # The cache record must predate the actual source file. The
+            # generation and index timestamps alone only specify seconds.
+            written_before_ns=document_written_at_ns if reference is None else None,
+        )
         if result is not None:
             return result
     raise PublishedSpeechUnavailable("the accepted speech result is missing or ambiguous")

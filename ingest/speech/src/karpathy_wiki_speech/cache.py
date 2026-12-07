@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from collections.abc import Mapping
 from dataclasses import replace
@@ -196,14 +197,24 @@ def load_cached_result(
 
 
 def load_indexed_result(
-    root: Path, audio_sha256: str, entry: Mapping[str, object]
+    root: Path,
+    audio_sha256: str,
+    entry: Mapping[str, object],
+    *,
+    written_before_ns: int | None = None,
 ) -> TranscriptionResult | None:
     """Verify a cache pointer and its payload against the producing identity."""
     path = index_result_path(root, entry)
     if path is None:
         return None
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        with path.open(encoding="utf-8") as stream:
+            if (
+                written_before_ns is not None
+                and os.fstat(stream.fileno()).st_mtime_ns >= written_before_ns
+            ):
+                return None
+            payload = json.load(stream)
     except (OSError, ValueError):
         return None
     if not isinstance(payload, dict):
