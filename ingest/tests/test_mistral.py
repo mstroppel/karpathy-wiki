@@ -813,8 +813,11 @@ class PublicationTests(Harness):
         page = self.page()
         shutil.rmtree(cache.cache_dir(self.speech_root))
         self.answer_with(TimeoutError("private detail"))
-        with mock.patch.object(publisher, "await_result", side_effect=self.worker_answer):
-            self.assertEqual(self.publish(), (0, 1))
+        with (
+            mock.patch.object(publisher, "await_result", side_effect=self.worker_answer),
+            self.assertRaises(publisher.SourceOperationalError),
+        ):
+            self.publish()
         self.assertEqual(os.readlink(self.sanitized / "current"), generation)
         self.assertEqual(self.page(), page)
         reports = sorted(self.quarantine.glob("*.error"))
