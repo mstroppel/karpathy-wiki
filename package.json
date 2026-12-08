@@ -14,7 +14,7 @@
   "devDependencies": {
     "@eslint/js": "10.0.1",
     "eslint": "10.16.0",
-    "globals": "17.14.0",
-    "oxfmt": "0.80.0"
+    "globals": "17.15.0",
+    "oxfmt": "0.81.0"
   }
 }
