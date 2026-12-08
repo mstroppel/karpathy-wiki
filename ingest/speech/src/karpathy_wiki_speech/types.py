@@ -118,15 +118,12 @@ class DecodedAudio:
 def accept_audio(path: str, limits: TranscriptionLimits) -> int:
     """Validate one audio file against the extension and size limits.
 
-    Returns the file size; content-free errors (the limit that rejected the
-    file) never carry audio content. Decoding/probing happens in
-    :func:`decode_audio` which additionally requires ffprobe.
+    Returns the file size; limit errors never carry audio content. Filesystem
+    failures propagate separately from input limits. Decoding happens in
+    :func:`decode_audio`.
     """
     limits.validate_path(path)
-    try:
-        input_bytes = size_of(path)
-    except OSError as error:
-        raise LimitExceededError("audio file is not readable") from error
+    input_bytes = size_of(path)
     if input_bytes > limits.max_bytes:
         raise LimitExceededError("audio file exceeds the configured size limit")
     return input_bytes
@@ -135,15 +132,15 @@ def accept_audio(path: str, limits: TranscriptionLimits) -> int:
 def decode_audio(path: str, limits: TranscriptionLimits) -> DecodedAudio:
     """Probe one audio file with PyAV and enforce the duration limit.
 
-    PyAV ships bundled FFmpeg libraries, so decoding needs no system
-    packages and no external binary. Errors surface content-free.
+    PyAV bundles FFmpeg libraries. Invalid recordings raise a content-free
+    limit error; unavailable dependencies and filesystem failures propagate.
     """
     input_bytes = accept_audio(path, limits)
-    try:
-        import av  # type: ignore[import-not-found]
+    import av  # type: ignore[import-not-found]
 
+    try:
         container = av.open(path, mode="r")
-    except Exception as error:  # noqa: BLE001 - ffmpeg errors are opaque
+    except (av.error.InvalidDataError, av.error.EOFError) as error:
         raise LimitExceededError("audio file could not be decoded") from error
     try:
         if container.duration is None or container.duration <= 0:
