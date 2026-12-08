@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import closing, nullcontext
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -541,8 +542,19 @@ class StartupTests(unittest.TestCase):
         (source.parent / "z-good.wav").write_bytes(b"synthetic success")
         status = Liveness(self.settings.speech_root / "worker-health.json")
         self.addCleanup(status.close)
-        with patch.object(publisher, "write_generation_metadata", side_effect=PermissionError):
+        private_path = str(source.with_name("PRIVATE_PUBLICATION_PATH"))
+        with (
+            patch.object(
+                publisher,
+                "write_generation_metadata",
+                side_effect=PermissionError(13, "PRIVATE_PUBLICATION_DETAIL", private_path),
+            ),
+            self.assertLogs(publisher.LOG, level="ERROR") as logs,
+        ):
             self.exercise_pipeline(SelectiveBackend(), status)
+        self.assertIn("Audio processing failed: PermissionError", logs.output[-1])
+        self.assertNotIn("PRIVATE_PUBLICATION", "\n".join(logs.output))
+        self.assertTrue(all(record.exc_info is None for record in logs.records))
         self.assert_compose_health(audio=1)
         self.assertFalse((self.settings.sanitized / "current").exists())
         with closing(StateStore.open(self.state_path)) as store:
@@ -553,12 +565,22 @@ class StartupTests(unittest.TestCase):
         status = Liveness(self.settings.speech_root / "worker-health.json")
         self.addCleanup(status.close)
         self.speech_poll(status, worker.FakeBackend())
+        self.settings = replace(
+            self.settings, mapping=self.settings.mapping.with_name("PRIVATE_AUDIO_MAPPING")
+        )
         self.settings.mapping.mkdir()
         (self.settings.mapping / "sources.json").mkdir()
         synchronize = Mock()
-        with self.assertLogs(publisher.LOG, level="ERROR"):
+        with self.assertLogs(publisher.LOG, level="ERROR") as logs:
             self.run_audio(synchronize=synchronize)
+        self.assertEqual(
+            logs.output,
+            ["ERROR:karpathy-wiki-audio:Audio source mapping read failed: IsADirectoryError"],
+        )
+        self.assertNotIn(str(self.settings.mapping), "\n".join(logs.output))
+        self.assertIsNone(logs.records[0].exc_info)
         synchronize.assert_not_called()
+        self.assertTrue(read_live(self.settings.health_path)["blocking_failure"])
         self.assert_compose_health(audio=1)
 
     def test_fresh_store_does_not_scan_backlog_before_readiness(self):

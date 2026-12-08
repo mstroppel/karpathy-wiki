@@ -1044,6 +1044,7 @@ def run(once: bool) -> None:
                 except (sqlite3.Error, OSError):
                     LOG.exception("Durable ingest state is unavailable; continuing without state")
                     store_failed = True
+            operation = "startup checks"
             try:
                 status.enter("initializing", environment.phase_timeout)
                 if store_failed:
@@ -1055,7 +1056,9 @@ def run(once: bool) -> None:
                 limits = speech_limits()
                 wait_for_worker(environment.speech_root)
                 requested_options_identity(options, environment.speech_root)
+                operation = "source mapping read"
                 source_ids = load_mapping(mapping)
+                operation = "startup checks"
                 if store is not None:
                     try:
                         restore_current_failure(
@@ -1067,6 +1070,7 @@ def run(once: bool) -> None:
                         LOG.error("Durable ingest failure status is unavailable")
                 status.enter("initializing", environment.phase_timeout)
                 probe(os.environ["WEBDAV_PATH"])
+                operation = "synchronization"
                 status.enter("synchronizing", environment.sync_timeout, ready=not store_failed)
                 synchronize(
                     incoming,
@@ -1074,6 +1078,7 @@ def run(once: bool) -> None:
                     timeout_seconds=environment.sync_timeout,
                     limits=limits,
                 )
+                operation = "processing"
                 changed, failed, degraded = process_cycle(
                     incoming,
                     sanitized,
@@ -1107,10 +1112,10 @@ def run(once: bool) -> None:
                 # Per-source diagnostics and the durable failure were already recorded.
                 failed = error.failed
                 status.fail()
-            except (OSError, RuntimeError, ValueError):
+            except (OSError, RuntimeError, ValueError) as error:
                 failed = 1
                 status.fail()
-                LOG.exception("Audio synchronization failed")
+                LOG.error("Audio %s failed: %s", operation, type(error).__name__)
             metrics = None
             if store is not None:
                 try:
