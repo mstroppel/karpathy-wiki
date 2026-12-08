@@ -52,9 +52,10 @@ def read_live(path: Path, *, now: float | None = None) -> dict[str, Any]:
 
 
 def read_healthy(path: Path, *, now: float | None = None) -> dict[str, Any]:
-    """Additionally reject recorded work failures (the Compose health policy)."""
+    """Additionally reject operational failures (the Compose health policy)."""
     payload = read_live(path, now=now)
-    if payload.get("failed") != 0:
+    failed = payload.get("failed")
+    if payload.get("blocking_failure") is not False or type(failed) is not int or failed < 0:
         raise RuntimeError("service is unready, failed, stale or stalled")
     return payload
 
@@ -67,6 +68,8 @@ class Liveness:
         self.phase = "startup"
         self.ready = False
         self.failed = 0
+        self.blocking_failure = False
+        self._cycle_blocked = False
         self.progress = 0
         self.last_success_at: float | None = None
         self.metrics: dict[str, Any] | None = None
@@ -87,7 +90,7 @@ class Liveness:
         with self.lock:
             remaining = self.deadline - time.monotonic()
             if remaining <= 0:
-                self.failed = max(self.failed, 1)
+                self._mark_failure(blocking=True, current_cycle=True)
                 self.phase = "stalled"
             now = time.time()
             payload = {
@@ -96,6 +99,7 @@ class Liveness:
                 "phase": self.phase,
                 "ready": self.ready,
                 "failed": self.failed,
+                "blocking_failure": self.blocking_failure,
                 "progress": self.progress,
                 "last_success_at": self.last_success_at,
                 "metrics": self.metrics,
@@ -115,7 +119,7 @@ class Liveness:
             raise ValueError("phase deadline must be positive")
         with self.lock:
             if time.monotonic() >= self.deadline:
-                self.failed = max(self.failed, 1)
+                self._mark_failure(blocking=True, current_cycle=True)
             self.phase = phase
             self.deadline = time.monotonic() + seconds
             self.progress += 1
@@ -123,17 +127,35 @@ class Liveness:
                 self.ready = ready
             self.write()
 
-    def fail(self) -> None:
+    def _mark_failure(self, *, blocking: bool, current_cycle: bool) -> None:
+        self.failed = max(self.failed, 1)
+        self.blocking_failure |= blocking
+        self._cycle_blocked |= blocking and current_cycle
+
+    def fail(self, *, blocking: bool = True, current_cycle: bool = True) -> None:
+        """Record a failure immediately; a restored failure predates the current attempt."""
         with self.lock:
-            self.failed = max(self.failed, 1)
+            self._mark_failure(blocking=blocking, current_cycle=current_cycle)
             self.write()
 
-    def finish(self, failed: int, idle_seconds: int) -> None:
+    def cycle_blocked(self) -> bool:
+        """Check the current attempt, including a deadline missed between heartbeats."""
         with self.lock:
-            self.failed = failed
-            if not failed:
+            return self._cycle_blocked or time.monotonic() >= self.deadline
+
+    def finish(self, failed: int, idle_seconds: int, *, keep_failure: bool = False) -> None:
+        """Record the cycle outcome; keep prior failures if recovery wasn't tested."""
+        with self.lock:
+            if time.monotonic() >= self.deadline:
+                self._mark_failure(blocking=True, current_cycle=True)
+            self.blocking_failure = self._cycle_blocked or (keep_failure and self.blocking_failure)
+            if failed or not keep_failure:
+                self.failed = failed
+            self.failed = max(self.failed, int(self.blocking_failure))
+            if not self.failed and not keep_failure:
                 self.last_success_at = time.time()
-            self.enter("failed" if failed else "idle", idle_seconds, ready=True)
+            self.enter("failed" if self.failed else "idle", idle_seconds, ready=True)
+            self._cycle_blocked = False
 
     def close(self) -> None:
         self.stop.set()

@@ -29,6 +29,7 @@ import json
 import logging
 import os
 import posixpath
+import re
 import shutil
 import signal
 import socket
@@ -66,6 +67,7 @@ from karpathy_wiki_ingest_audio.identity import load_mapping, resolve_identity, 
 from karpathy_wiki_ingest_audio.redaction import redact_transcript
 from karpathy_wiki_ingest_audio.render import render_transcript_document
 from karpathy_wiki_ingest_audio.speech_client import (
+    SpeechProcessingError,
     SpeechTimeoutError,
     await_result,
     clear_failure,
@@ -77,6 +79,7 @@ from karpathy_wiki_ingest_audio.speech_client import (
 from karpathy_wiki_speech.liveness import Liveness, positive_seconds
 from karpathy_wiki_speech.types import (
     DEFAULT_LIMITS,
+    LimitExceededError,
     TranscriptionLimits,
     TranscriptionOptions,
     TranscriptionResult,
@@ -94,6 +97,14 @@ STAGING_PREFIX = ".staging-"
 TRANSCRIPT_DIRECTORY = "recordings"
 
 RENDERER_VERSION = 3
+
+
+class SourceOperationalError(RuntimeError):
+    """A rejected generation includes at least one operational failure."""
+
+    def __init__(self, failed: int):
+        super().__init__("audio source processing encountered an operational failure")
+        self.failed = failed
 
 
 @dataclass(frozen=True)
@@ -209,7 +220,7 @@ def requested_options_identity(options: TranscriptionOptions, speech_root: Path)
 
 def _int_env(name: str, default: int) -> int:
     value = os.getenv(name, "").strip()
-    return int(value) if value else default
+    return positive_seconds(name, default) if value else default
 
 
 def speech_limits() -> TranscriptionLimits:
@@ -287,13 +298,13 @@ def sanitize_into_generation(
 ) -> tuple[list[ManifestItem], int, int]:
     """Render, redact, and validate every source into the fresh generation.
 
-    Sources that fail the speech worker, the redaction, or privacy
-    validation are quarantined content-free and reported in the manifest;
-    the caller refuses to publish a generation with failures.
+    Record content-free quarantine diagnostics and finish processing the
+    other recordings. If any failure was operational, report that separately
+    so it blocks readiness as well as publication.
     """
     items: list[ManifestItem] = []
-    errors: list[dict[str, str]] = []
     failed = 0
+    operational_failure = False
     changed = 0
     for work in build_sources(mapping, inventory, source_ids):
         if status is not None:
@@ -357,17 +368,22 @@ def sanitize_into_generation(
             stage = "quarantine_cleanup"
             (quarantine / f"{work.source_id}.error").unlink(missing_ok=True)
         except (OSError, RuntimeError, ValueError) as error:
+            if stage == "speech":
+                recording_rejected = isinstance(error, LimitExceededError) or (
+                    isinstance(error, SpeechProcessingError) and error.recording_rejected
+                )
+            else:
+                # Value errors while transforming input can reject that source.
+                # Errors from staging output or updating quarantine cannot.
+                recording_rejected = isinstance(error, ValueError) and stage not in (
+                    "output_write",
+                    "quarantine_cleanup",
+                )
+            operational_failure |= not recording_rejected
             if status is not None:
-                status.fail()
+                status.fail(blocking=not recording_rejected)
             failed += 1
             report_quarantine(quarantine, work.source_id, type(error).__name__, generation_name)
-            errors.append(
-                {
-                    "source_key": work.source_id,
-                    "path": posixpath.join(TRANSCRIPT_DIRECTORY, f"{work.source_id}.md"),
-                    "error": f"processing:{type(error).__name__}",
-                }
-            )
             reason = "detail_unavailable"
             if isinstance(error, SpeechTimeoutError):
                 reason = "timeout"
@@ -383,6 +399,8 @@ def sanitize_into_generation(
                 generation_name,
                 job_id or "unavailable",
             )
+    if operational_failure:
+        raise SourceOperationalError(failed)
     return items, changed, failed
 
 
@@ -762,6 +780,10 @@ def supersede_lost_inputs(store: StateStore, current_job_id: str, *, now: int) -
         )
 
 
+def is_recording_quarantine(error: str | None) -> bool:
+    return error is not None and re.fullmatch(r"quarantined:[1-9][0-9]*", error) is not None
+
+
 def process_cycle(
     snapshot: Path,
     sanitized: Path,
@@ -844,6 +866,8 @@ def process_cycle(
                     job.id,
                     job.attempts,
                 )
+                if status is not None:
+                    status.fail(blocking=not is_recording_quarantine(job.last_error))
                 return 0, 1, False
             store.rearm(job.id, now=moment)
         lease = store.claim(
@@ -856,6 +880,8 @@ def process_cycle(
             LOG.info(
                 "Audio ingest job %s is not claimable yet; keeping the active generation", job.id
             )
+            if status is not None:
+                status.fail(blocking=not is_recording_quarantine(job.last_error))
             return 0, 1, False
         if published_matches(sanitized, anonymizer, inventory, speech_identity):
             # A previous cycle published the generation but died before
@@ -892,16 +918,26 @@ def process_cycle(
             changed, failed = publish_with_heartbeat(
                 run_publish, store, lease.id, lease_seconds, status=status
             )
+            if failed and status is not None and status.cycle_blocked():
+                raise SourceOperationalError(failed)
+            published = (changed, failed)
+            if not failed:
+                save_mapping(mapping, source_ids)
         except StateError:
             raise
         except Exception as error:
             store.fail(lease.id, error=f"publication:{type(error).__name__}", now=moment)
             raise
-        published = (changed, failed)
         if failed:
-            store.fail(lease.id, error=f"quarantined:{failed}", now=moment)
+            # A retry that still can't publish has not verified recovery
+            # from an earlier operational failure on these same inputs.
+            last_error = job.last_error
+            if last_error is None or is_recording_quarantine(last_error):
+                last_error = f"quarantined:{failed}"
+            elif status is not None:
+                status.fail()
+            store.fail(lease.id, error=last_error, now=moment)
             return changed, failed, False
-        save_mapping(mapping, source_ids)
         generation = active_generation(sanitized)
         assert generation is not None
         record_generation(store, sanitized, generation, anonymizer.fingerprint, now=moment)
@@ -979,7 +1015,7 @@ def restore_current_failure(
         job.state == JOB_DEAD
         or (job.state not in (JOB_SUCCEEDED, JOB_SUPERSEDED) and job.last_error is not None)
     ):
-        status.fail()
+        status.fail(blocking=not is_recording_quarantine(job.last_error), current_cycle=False)
 
 
 def run(once: bool) -> None:
@@ -1018,6 +1054,8 @@ def run(once: bool) -> None:
                 options = speech_options()
                 limits = speech_limits()
                 wait_for_worker(environment.speech_root)
+                requested_options_identity(options, environment.speech_root)
+                source_ids = load_mapping(mapping)
                 if store is not None:
                     try:
                         restore_current_failure(
@@ -1036,7 +1074,6 @@ def run(once: bool) -> None:
                     timeout_seconds=environment.sync_timeout,
                     limits=limits,
                 )
-                source_ids = load_mapping(mapping)
                 changed, failed, degraded = process_cycle(
                     incoming,
                     sanitized,
@@ -1058,14 +1095,21 @@ def run(once: bool) -> None:
                 )
             except KeyError as error:
                 failed = 1
+                status.fail()
                 LOG.exception("Audio configuration is incomplete: %s is missing", error)
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
                 # rclone already retried internally; keep the daemon alive and
                 # retry on the next synchronization interval.
                 failed = 1
+                status.fail()
                 LOG.error("rclone operation failed: %s", type(error).__name__)
+            except SourceOperationalError as error:
+                # Per-source diagnostics and the durable failure were already recorded.
+                failed = error.failed
+                status.fail()
             except (OSError, RuntimeError, ValueError):
                 failed = 1
+                status.fail()
                 LOG.exception("Audio synchronization failed")
             metrics = None
             if store is not None:
@@ -1076,11 +1120,11 @@ def run(once: bool) -> None:
                     degraded = True
             if degraded or store_failed:
                 # A cycle without durable coordination is a real failure.
-                failed = 1
+                status.fail()
             status.metrics = metrics
             status.finish(failed, interval + 120)
             if once:
-                if failed:
+                if status.failed:
                     raise SystemExit(1)
                 return
             if stop_event.wait(interval):

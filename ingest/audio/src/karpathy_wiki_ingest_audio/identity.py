@@ -27,10 +27,10 @@ def load_mapping(directory: Path) -> dict[str, str]:
     path = directory / MANIFEST_MAPPING_NAME
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {}
     if not isinstance(payload, dict):
-        return {}
+        raise ValueError("the audio source mapping is not a JSON object")
     return {
         key: value
         for key, value in payload.items()

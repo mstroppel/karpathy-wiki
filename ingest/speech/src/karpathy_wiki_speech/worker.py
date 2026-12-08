@@ -38,6 +38,7 @@ from karpathy_wiki_speech.liveness import Liveness, positive_seconds, read_healt
 from karpathy_wiki_speech.mistral import MistralBackend
 from karpathy_wiki_speech.types import (
     DecodedAudio,
+    LimitExceededError,
     TranscriptionOptions,
     TranscriptionResult,
     file_revision,
@@ -76,7 +77,7 @@ def worker_pipeline_options() -> TranscriptionOptions:
 
 def _int_env(name: str, default: int) -> int:
     value = os.getenv(name, "").strip()
-    return int(value) if value else default
+    return positive_seconds(name, default) if value else default
 
 
 def speech_limits():
@@ -175,7 +176,7 @@ def run_cycle(
             write_failure(root, identifier, f"processing:{type(error).__name__}")
             failed += 1
             if status is not None:
-                status.fail()
+                status.fail(blocking=not isinstance(error, LimitExceededError))
         request.unlink(missing_ok=True)
     return completed, failed
 
@@ -426,6 +427,7 @@ def run_monitored(speech_root: Path, once: bool, status: Liveness) -> None:
     atomic_json(speech_root / "worker-identity.json", {"identity": worker_tag})
     status.enter("idle", poll_seconds + 120, ready=True)
     while not stop_event.is_set():
+        completed = 0
         failure_count = 0
         try:
             completed, failure_count = run_cycle(
@@ -442,10 +444,13 @@ def run_monitored(speech_root: Path, once: bool, status: Liveness) -> None:
                 LOG.info("Speech cycle completed: %s done, %s failed", completed, failure_count)
         except (OSError, ValueError, RuntimeError):
             LOG.exception("Speech worker cycle failed")
+            status.fail()
             failure_count = 1
-        status.finish(failure_count, poll_seconds + 120)
+        # Empty polls and rejected inputs don't establish recovery from a
+        # previous operational failure such as a cache write failure.
+        status.finish(failure_count, poll_seconds + 120, keep_failure=not completed)
         if once:
-            if failure_count:
+            if status.failed:
                 raise SystemExit(1)
             return
         if stop_event.wait(poll_seconds):

@@ -1039,7 +1039,12 @@ class FailureTests(CycleHarness):
                     mock.patch.object(publisher, operation, side_effect=exception("failed")),
                     self.assertLogs(publisher.LOG, level="ERROR") as logs,
                 ):
-                    self.assertEqual(self.cycle(store=None), (0, 1, False))
+                    if stage == "speech":
+                        with self.assertRaises(publisher.SourceOperationalError) as caught:
+                            self.cycle(store=None)
+                        self.assertEqual(caught.exception.failed, 1)
+                    else:
+                        self.assertEqual(self.cycle(store=None), (0, 1, False))
                 report = next(self.quarantine.glob("*.error")).read_text(encoding="utf-8")
                 fields = dict(line.split("=", 1) for line in report.splitlines())
                 message = logs.output[-1]
@@ -1066,8 +1071,9 @@ class FailureTests(CycleHarness):
         with (
             mock.patch.object(publisher, "atomic_write", side_effect=fail_output),
             self.assertLogs(publisher.LOG, level="ERROR") as logs,
+            self.assertRaises(publisher.SourceOperationalError),
         ):
-            self.assertEqual(self.cycle(store=None), (0, 1, False))
+            self.cycle(store=None)
         self.assertIn("stage=output_write error_type=OSError reason=filesystem", logs.output[-1])
 
         instance = anonymizer()
@@ -1091,8 +1097,11 @@ class FailureTests(CycleHarness):
         write_recording(self.incoming, "a.mp3")
         with mock.patch.object(publisher, "transcribe_source", side_effect=RuntimeError("failed")):
             for now in (1000, 1060, 1180, 1420, 1900):
-                with self.assertLogs(publisher.LOG, level="ERROR") as logs:
-                    self.assertEqual(self.cycle(now=now), (0, 1, False))
+                with (
+                    self.assertLogs(publisher.LOG, level="ERROR") as logs,
+                    self.assertRaises(publisher.SourceOperationalError),
+                ):
+                    self.cycle(now=now)
                 job, _ = self.store.enqueue(
                     "ingest",
                     {"provider": SOURCE_NAME, "upstream_files": 1},
@@ -1108,6 +1117,7 @@ class FailureTests(CycleHarness):
                 self.assertIn(f"job={job.id}", logs.output[-1])
         self.assertEqual(job.state, "dead")
         self.assertEqual(job.attempts, 5)
+        self.assertEqual(job.last_error, "publication:SourceOperationalError")
         with (
             mock.patch.object(publisher, "publish_generation") as publish,
             self.assertLogs(publisher.LOG, level="ERROR") as logs,
@@ -1206,6 +1216,8 @@ class WorkerLifecycleTests(unittest.TestCase):
         missing = self.root / "missing.json"
         for path, failures in ((healthy, 0), (failing, 3)):
             status = Liveness(path)
+            if failures:
+                status.fail()
             status.finish(failures, 120)
             status.close()
         speech_worker.health_check(healthy)  # must not raise
@@ -1214,14 +1226,14 @@ class WorkerLifecycleTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             speech_worker.health_check(missing)
 
-    def test_decode_without_av_reports_content_free_limit_error(self):
+    def test_missing_decoder_is_an_operational_error(self):
         from karpathy_wiki_speech.types import decode_audio
 
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "tiny.mp3"
             path.write_bytes(b"nonempty")
             with mock.patch.dict(sys.modules, {"av": None}):
-                with self.assertRaisesRegex(LimitExceededError, "decoded"):
+                with self.assertRaises(ModuleNotFoundError):
                     decode_audio(str(path), DEFAULT_LIMITS)
 
     def test_worker_identity_is_stable_and_config_sensitive(self):
