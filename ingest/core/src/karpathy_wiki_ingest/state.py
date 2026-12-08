@@ -20,7 +20,7 @@ import re
 import sqlite3
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -159,6 +159,7 @@ class StateStore:
 
     def __init__(self, connection: sqlite3.Connection) -> None:
         self._connection = connection
+        self._database_path: str = connection.execute("PRAGMA database_list").fetchone()[2]
 
     @classmethod
     def open(cls, path: str | Path, *, busy_timeout_ms: int = 5000) -> StateStore:
@@ -183,6 +184,10 @@ class StateStore:
 
     def close(self) -> None:
         self._connection.close()
+
+    def connect(self) -> StateStore:
+        """Open an independent connection for work on another thread."""
+        return self.open(self._database_path)
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
@@ -320,6 +325,37 @@ class StateStore:
             for row in rows
         ]
 
+    def unresolved_ingest_failures(self, provider: str, *, error_prefix: str) -> set[str]:
+        """Return jobs with matching failures after the provider's last success."""
+        # Use event order rather than the mutable job timestamp. Superseding
+        # and lease expiry aren't failures, and neither proves recovery.
+        rows = self._connection.execute(
+            """WITH provider_jobs AS (
+                   SELECT id, last_error FROM jobs
+                   WHERE job_type = 'ingest' AND json_extract(payload, '$.provider') = ?
+               ), last_success AS (
+                   SELECT COALESCE(MAX(e.id), 0) AS id
+                   FROM job_events AS e JOIN provider_jobs AS j ON j.id = e.job_id
+                   WHERE e.to_state = ?
+               )
+               SELECT DISTINCT j.id
+               FROM job_events AS e JOIN provider_jobs AS j ON j.id = e.job_id
+               WHERE e.id > (SELECT id FROM last_success)
+                 AND e.from_state = ? AND e.to_state IN (?, ?)
+                 AND e.detail LIKE 'lease=% attempts=%'
+                 AND substr(j.last_error, 1, length(?)) = ?""",
+            (
+                provider,
+                JOB_SUCCEEDED,
+                JOB_LEASED,
+                JOB_PENDING,
+                JOB_DEAD,
+                error_prefix,
+                error_prefix,
+            ),
+        )
+        return {row["id"] for row in rows}
+
     def _job_row_for_update(self, connection: sqlite3.Connection, job_id: str) -> sqlite3.Row:
         row = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
         if row is None:
@@ -367,16 +403,18 @@ class StateStore:
         *,
         lease_seconds: int = 600,
         now: int | None = None,
+        exclusive_provider: str | None = None,
     ) -> Lease | None:
         """Atomically move a retryable job to ``leased`` and hand out its lease.
 
         Returns ``None`` when the job is not claimable: unknown, terminal,
         leased by a live holder, or waiting out its retry backoff.
+        For ingest, ``exclusive_provider`` also excludes other active leases for that provider.
         """
         _check_text(holder, "holder", _HOLDER_LIMIT)
         _check_positive(lease_seconds, "lease_seconds")
-        moment = _now() if now is None else now
         with self._transaction() as connection:
+            moment = _now() if now is None else now
             row = self._job_row_for_update(connection, job_id)
             if row["state"] != JOB_PENDING or row["next_attempt_at"] > moment:
                 return None
@@ -388,6 +426,15 @@ class StateStore:
                     "SELECT 1 FROM leases AS l JOIN jobs AS j ON j.id = l.job_id"
                     " WHERE j.job_type = 'publish' AND l.expires_at > ? LIMIT 1",
                     (moment,),
+                ).fetchone()
+                if occupied is not None:
+                    return None
+            elif exclusive_provider is not None:
+                occupied = connection.execute(
+                    "SELECT 1 FROM leases AS l JOIN jobs AS j ON j.id = l.job_id"
+                    " WHERE j.job_type = 'ingest' AND l.expires_at > ?"
+                    " AND json_extract(j.payload, '$.provider') = ? LIMIT 1",
+                    (moment, exclusive_provider),
                 ).fetchone()
                 if occupied is not None:
                     return None
@@ -427,6 +474,13 @@ class StateStore:
             raise StateError(f"lease {lease_id} expired at {row['expires_at']} and cannot be used")
         return row
 
+    @contextmanager
+    def lease_fence(self, lease_id: str, *, clock: Callable[[], int] = _now) -> Iterator[None]:
+        """Hold the writer lock from checking lease authority through a filesystem commit."""
+        with self._transaction() as connection:
+            self._held_lease_row(connection, lease_id, clock())
+            yield
+
     def pending_jobs(self, job_type: str) -> list[Job]:
         """All pending jobs of a type, oldest first."""
         if job_type not in JOB_TYPES:
@@ -449,14 +503,17 @@ class StateStore:
         jobs = [self._job(row) for row in rows]
         return [job for job in jobs if job is not None]
 
-    def supersede(self, job_id: str, *, now: int | None = None) -> Job:
+    def supersede(self, job_id: str, *, now: int | None = None, lease_id: str | None = None) -> Job:
         """Terminal transition for a pending job whose input no longer exists.
 
         Superseded accepted work cannot be recovered (its immutable input is
         gone), so it is recorded as terminal instead of pending forever.
+        When supplied, the lease must still be held at the time of transition.
         """
-        moment = _now() if now is None else now
         with self._transaction() as connection:
+            moment = _now() if now is None else now
+            if lease_id is not None:
+                self._held_lease_row(connection, lease_id, moment)
             row = self._job_row_for_update(connection, job_id)
             if row["state"] != JOB_PENDING:
                 raise StateError(f"job {job_id} in state {row['state']} cannot be superseded")
@@ -470,15 +527,22 @@ class StateStore:
             )
         return self.job(job_id)
 
-    def heartbeat(self, lease_id: str, *, lease_seconds: int, now: int | None = None) -> Lease:
+    def heartbeat(
+        self,
+        lease_id: str,
+        *,
+        lease_seconds: int,
+        now: int | None = None,
+        clock: Callable[[], int] = _now,
+    ) -> Lease:
         """Extend a held lease; long work must never rely on a stale lease.
 
         An expired lease cannot be renewed: the job must be recovered through
         ``expire_leases`` so restart recovery cannot be blocked indefinitely.
         """
         _check_positive(lease_seconds, "lease_seconds")
-        moment = _now() if now is None else now
         with self._transaction() as connection:
+            moment = clock() if now is None else now
             self._held_lease_row(connection, lease_id, moment)
             connection.execute(
                 "UPDATE leases SET expires_at = ? WHERE id = ?", (moment + lease_seconds, lease_id)
@@ -496,8 +560,8 @@ class StateStore:
         Like a renewal, the completion is rejected once the lease has expired:
         the time-limited authority cannot be exercised late.
         """
-        moment = _now() if now is None else now
         with self._transaction() as connection:
+            moment = _now() if now is None else now
             lease_row = self._held_lease_row(connection, lease_id, moment)
             job_row = self._job_row_for_update(connection, lease_row["job_id"])
             if job_row["state"] != JOB_LEASED:
@@ -534,8 +598,8 @@ class StateStore:
         _check_positive(base_backoff_seconds, "base_backoff_seconds")
         _check_positive(max_backoff_seconds, "max_backoff_seconds")
         _check_positive(max_attempts, "max_attempts")
-        moment = _now() if now is None else now
         with self._transaction() as connection:
+            moment = _now() if now is None else now
             lease_row = self._held_lease_row(connection, lease_id, moment)
             job_row = self._job_row_for_update(connection, lease_row["job_id"])
             if job_row["state"] != JOB_LEASED:
@@ -577,6 +641,7 @@ class StateStore:
                         job_row["id"],
                         state=JOB_PENDING,
                         next_attempt_at=moment,
+                        last_error=job_row["last_error"],
                         at=moment,
                         from_state=JOB_LEASED,
                         detail=f"lease={row['id']} expired",
@@ -584,7 +649,7 @@ class StateStore:
                 connection.execute("DELETE FROM leases WHERE id = ?", (row["id"],))
         return len(expired)
 
-    def rearm(self, job_id: str, *, now: int | None = None) -> Job:
+    def rearm(self, job_id: str, *, now: int | None = None, preserve_error: bool = False) -> Job:
         """Recovery transition: make a terminal job claimable again.
 
         Only used when the recorded outcome is gone (for example after a
@@ -600,6 +665,7 @@ class StateStore:
                 job_id,
                 state=JOB_PENDING,
                 next_attempt_at=moment,
+                last_error=row["last_error"] if preserve_error else None,
                 attempts=0,
                 at=moment,
                 from_state=row["state"],
@@ -618,11 +684,13 @@ class StateStore:
         item_count: int,
         redaction_fingerprint: str | None = None,
         now: int | None = None,
+        lease_id: str | None = None,
     ) -> bool:
         """Record an immutable source generation; ``False`` if already known.
 
         ``manifest_revision`` is the SHA-256 of the generation's manifest, so
         a recorded generation can always be verified against the filesystem.
+        When supplied, the lease must still be held at the time of insertion.
         """
         _check_text(provider, "provider", _IDEMPOTENCY_KEY_LIMIT)
         _check_text(generation_id, "generation_id", _IDEMPOTENCY_KEY_LIMIT)
@@ -630,8 +698,10 @@ class StateStore:
             raise ValueError("manifest_revision must be a lowercase SHA-256 digest")
         if not isinstance(item_count, int) or isinstance(item_count, bool) or item_count < 0:
             raise ValueError("item_count must be a non-negative integer")
-        moment = _now() if now is None else now
         with self._transaction() as connection:
+            moment = _now() if now is None else now
+            if lease_id is not None:
+                self._held_lease_row(connection, lease_id, moment)
             cursor = connection.execute(
                 "INSERT OR IGNORE INTO source_generations"
                 " (provider, generation_id, manifest_revision, item_count,"

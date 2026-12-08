@@ -222,14 +222,19 @@ generation. Invalid credentials, inaccessible storage and unavailable dependenci
 do not count as successful initialization.
 
 Before advertising readiness, the provider checks durable failure status for the
-persisted local snapshot, redaction configuration and active speech identity.
-An unchanged dead or retrying job remains unhealthy across restarts, including
-during synchronization; historical jobs for different inputs and superseded jobs
-do not block readiness. Only a successful cycle clears a restored failure.
+persisted local snapshot and redaction configuration. Speech identity is used
+only to recognize unresolved jobs created with the former job key.
+An unresolved operational failure stays unhealthy across restarts, including
+during synchronization. A publication fault remains blocking when inputs change
+and the replacement job only reaches quarantine. A later successful publication
+and durable completion clear the fault; older failures from before that recovery
+do not block readiness. Existing `quarantined:N` job errors lack a per-source cause:
+they remain visible but do not block readiness after current initialization and
+dependency checks pass, even when backoff is active or retries are exhausted.
 
 Both processes write a content-free heartbeat every 10 seconds. Health requires
-`ready=true`, no recorded failure, a heartbeat no older than 120 seconds, and an
-unexpired **fixed phase deadline**. The heartbeat cannot extend that deadline.
+`ready=true`, `blocking_failure=false`, a heartbeat no older than 120 seconds,
+and an unexpired **fixed phase deadline**. The heartbeat cannot extend that deadline.
 Actual work advances phases/progress; there is no deadline for the whole backlog:
 
 - `startup` / `initializing`: not ready until initialization and dependency checks
@@ -240,13 +245,23 @@ Actual work advances phases/progress; there is no deadline for the whole backlog
 - `speech_wait` / worker `transcribing`: bounded by `SPEECH_TIMEOUT_SEC` per
   recording. The provider checks dependency liveness at least every 10 seconds
   while waiting; per-recording failure reports fail only their matching request.
-  A previous worker request failure keeps Compose health failing, but does not
-  quarantine unrelated requests while the worker remains live within its deadline.
+  An input rejection (for example a local or hosted size or duration limit) does
+  not fail Compose health. Operational failures such as backend authentication,
+  inability to read required state, and failed result writes do fail health.
+  The worker keeps that failure visible through empty polls and cache replays.
+  It can still process other queued requests; a fresh transcription that is
+  successfully written can clear the failure.
   Long blocking backend calls have no finer progress proof: a
   wedged-but-alive backend is detected at this configured deadline, not instantly;
-- `idle`: a real completed cycle; bounded by the configured pause plus 120 seconds;
-- `failed` (including degraded state, exhausted retries and quarantine) stays
-  unhealthy during retry; only a completed successful cycle clears failures.
+- `idle`: waiting for work or the next cycle, bounded by the configured pause
+  plus 120 seconds;
+- `failed`: an unsuccessful cycle. A recording-only failure can be ready in this
+  phase, even when the rejected recording was the only startup input. The provider
+  continues processing intact recordings and can cache their speech results, but
+  a rejected generation leaves the last complete generation active. On the first
+  run it publishes no partial generation. Operational failures remain blocking
+  during retries; a successful cycle for the current inputs clears a durable
+  operational failure. A failed `--once` run still exits nonzero.
   `stalled` means a phase exceeded its deadline. A dead process becomes stale
   even if its phase deadline was much longer.
 
@@ -266,7 +281,8 @@ require explicit recovery as described in [backup/restore](backup-restore.md).
 Do not touch a health file manually or claim a completed cycle from readiness.
 
 Inspect private, content-free phase/progress, `deadline_at`, `checked_at`, `failed`
-and `last_success_at` (null until a successful cycle):
+(`failed` can be nonzero even when ready), `blocking_failure`, and `last_success_at`
+(null until a successful cycle; a rejected cycle does not advance it):
 
 ```sh
 ./karpathy-wiki.sh exec -T audio-ingest cat /tmp/health.json
@@ -277,8 +293,10 @@ and `last_success_at` (null until a successful cycle):
 After changing bounds, recreate both audio services. No real-model calls are
 needed to validate health: `test_audio_health.py` covers long active work beyond
 the old grace/wait, startup/restart, idle, stale/stalled phases and failed
-dependencies/state. The daemon scheduling test also delays a fake transcription
-by 1,801 simulated seconds while proving readiness without cycle success.
+dependencies/state. Synthetic hosted-limit rejections exercise both Compose
+health commands and durable restart, including backed-off and exhausted jobs.
+The daemon scheduling test also delays a fake transcription by 1,801 simulated
+seconds while proving readiness without cycle success.
 
 ## Quarantine and dead-job diagnostics
 

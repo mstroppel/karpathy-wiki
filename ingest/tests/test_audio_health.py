@@ -4,9 +4,11 @@ import json
 import os
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -16,7 +18,15 @@ from karpathy_wiki_ingest_audio.connector import probe, synchronize
 from karpathy_wiki_ingest_audio.speech_client import await_result
 from karpathy_wiki_speech import worker
 from karpathy_wiki_speech.liveness import Liveness, read_healthy, read_live
+from karpathy_wiki_speech.mistral import HostedInputLimitError
 from karpathy_wiki_speech.types import DEFAULT_LIMITS, TranscriptionOptions, file_revision
+
+
+class SelectiveBackend(worker.FakeBackend):
+    def transcribe(self, path, decoded, options):
+        if Path(path).read_bytes() == b"synthetic rejection":
+            raise HostedInputLimitError("synthetic rejection")
+        return super().transcribe(path, decoded, options)
 
 
 class LivenessTests(unittest.TestCase):
@@ -78,6 +88,7 @@ class LivenessTests(unittest.TestCase):
             read_healthy(self.path)
 
     def test_idle_is_bounded_and_failure_remains_during_retry(self):
+        self.status.fail()
         self.status.finish(1, 3720)
         self.status.enter("synchronizing", 3600)
         with self.assertRaises(RuntimeError):
@@ -88,6 +99,24 @@ class LivenessTests(unittest.TestCase):
         self.status.write()
         with self.assertRaises(RuntimeError):
             read_healthy(self.path)
+
+    def test_recording_failure_preserves_success_and_does_not_mask_stall(self):
+        self.status.finish(0, 120)
+        succeeded_at = self.now
+        self.status.enter("speech_wait", 30)
+        self.now += 10
+        self.status.fail(blocking=False)
+        self.status.finish(1, 120)
+        payload = read_healthy(self.path)
+        self.assertEqual(payload["failed"], 1)
+        self.assertEqual(payload["last_success_at"], succeeded_at)
+        self.status.enter("speech_wait", 30)
+        self.now += 31
+        self.assertTrue(self.status.cycle_blocked())
+        self.status.finish(1, 120)
+        with self.assertRaises(RuntimeError):
+            read_healthy(self.path)
+        self.assertEqual(read_live(self.path)["last_success_at"], succeeded_at)
 
     def test_restart_overwrites_a_previous_ready_record(self):
         self.status.finish(0, 3720)
@@ -149,7 +178,7 @@ class LivenessTests(unittest.TestCase):
             payload = read_healthy(self.path)
             self.assertEqual(payload["phase"], "transcribing")
             self.assertIsNone(payload["last_success_at"])
-            return 1
+            return True
 
         with (
             patch.object(worker, "parse_request", return_value={"synthetic": True}),
@@ -307,6 +336,7 @@ class StartupTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
+        self.state_path = root / "state.sqlite3"
         self.settings = publisher.Settings(
             incoming=root / "incoming",
             sanitized=root / "sources",
@@ -317,7 +347,7 @@ class StartupTests(unittest.TestCase):
             interval=3600,
             redactions=root / "redactions",
             health_path=root / "health.json",
-            state_path=root / "state.sqlite3",
+            state_path=self.state_path,
         )
         self.settings.redactions.write_text(
             '{"people":[{"values":["Synthetic Person"],"replacement":"[PERSON]"}]}'
@@ -326,6 +356,339 @@ class StartupTests(unittest.TestCase):
         (self.settings.speech_root / "worker-identity.json").write_text(
             json.dumps({"identity": "a" * 64})
         )
+
+    def run_audio(self, *, once=False, synchronize=None):
+        stop = Mock(is_set=lambda: False, wait=lambda _: True)
+        with (
+            patch.object(publisher.Settings, "from_env", return_value=self.settings),
+            patch.object(publisher, "install_stop_handler", return_value=stop),
+            patch.object(publisher, "probe"),
+            patch.object(publisher, "synchronize", side_effect=synchronize),
+            patch.dict(os.environ, {"WEBDAV_PATH": "Recordings"}),
+        ):
+            publisher.run(once=once)
+
+    def speech_poll(self, status, backend):
+        stop = Mock(is_set=lambda: False, wait=lambda _: True)
+        with (
+            patch.object(worker, "worker_backend", return_value=backend),
+            patch.object(worker, "install_stop_handler", return_value=stop),
+        ):
+            worker.run_monitored(self.settings.speech_root, once=False, status=status)
+
+    def assert_compose_health(self, *, audio=0, speech=0):
+        worker_health = self.settings.speech_root / "worker-health.json"
+        environment = os.environ | {
+            "HEALTH_PATH": str(self.settings.health_path),
+            "SPEECH_ROOT": str(self.settings.speech_root),
+        }
+        for module, arguments, expected in (
+            ("karpathy_wiki_ingest_audio.health", [], audio),
+            ("karpathy_wiki_speech", ["--health-check", str(worker_health)], speech),
+        ):
+            check = subprocess.run(
+                [sys.executable, "-m", module, *arguments],
+                env=environment,
+                capture_output=True,
+                check=False,
+                timeout=10,
+            )
+            self.assertEqual(check.returncode, expected, (module, check.stderr))
+
+    def current_job(self, store):
+        anonymizer = publisher.TargetedAnonymizer.from_file(self.settings.redactions)
+        inventory = publisher.audio_inventory(self.settings.incoming, DEFAULT_LIMITS)
+        return store.job_by_idempotency_key(
+            publisher.cycle_idempotency_key(anonymizer.fingerprint, inventory)
+        )
+
+    def exercise_pipeline(self, backend, worker_status, **kwargs):
+        self.speech_poll(worker_status, backend)
+        with patch.object(
+            speech_client.time,
+            "sleep",
+            side_effect=lambda _: self.speech_poll(worker_status, backend),
+        ):
+            self.run_audio(**kwargs)
+
+    def test_only_hosted_input_rejection_is_ready_even_after_durable_restart(self):
+        self.settings.incoming.mkdir()
+        (self.settings.incoming / "bad.wav").write_bytes(b"synthetic overlong recording")
+        status = Liveness(self.settings.speech_root / "worker-health.json")
+        self.addCleanup(status.close)
+        with (
+            patch.object(
+                worker.FakeBackend,
+                "transcribe",
+                side_effect=HostedInputLimitError("private detail"),
+            ),
+            self.assertLogs("karpathy-wiki-speech", level="ERROR") as speech_logs,
+            self.assertLogs(publisher.LOG, level="ERROR") as audio_logs,
+        ):
+            self.exercise_pipeline(worker.FakeBackend(), status)
+        self.assertIn("HostedInputLimitError", "\n".join(speech_logs.output))
+        self.assertIn("was quarantined", "\n".join(audio_logs.output))
+        self.assertNotIn("private detail", "\n".join(speech_logs.output + audio_logs.output))
+        self.assertFalse((self.settings.sanitized / "current").exists())
+        self.assertFalse((self.settings.sanitized / "manifest.json").exists())
+        self.assertEqual(len(list(self.settings.quarantine.glob("*.error"))), 1)
+        self.assertEqual(len(list((self.settings.speech_root / "failures").glob("*.json"))), 1)
+
+        self.assert_compose_health()
+        for path in (status.path, self.settings.health_path):
+            payload = read_healthy(path)
+            self.assertEqual(payload["failed"], 1)
+            self.assertIsNone(payload["last_success_at"])
+
+        for job_state in ("pending", "dead"):
+            with self.subTest(state=job_state):
+                with closing(StateStore.open(self.state_path)) as store:
+                    job = self.current_job(store)
+                    self.assertEqual(job.state, job_state)
+                    self.assertEqual(job.last_error, "quarantined:1")
+                self.settings.health_path.unlink()
+                with self.assertRaises(SystemExit) as caught:
+                    self.run_audio(
+                        once=True, synchronize=lambda *args, **kwargs: self.assert_compose_health()
+                    )
+                self.assertEqual(caught.exception.code, 1)
+                self.assert_compose_health()
+                self.assertIsNone(read_healthy(self.settings.health_path)["last_success_at"])
+                if job_state == "pending":
+                    with closing(StateStore.open(self.state_path)) as store:
+                        lease = store.claim(job.id, "test", now=job.next_attempt_at)
+                        assert lease is not None
+                        store.fail(
+                            lease.id, job.last_error, now=job.next_attempt_at, max_attempts=1
+                        )
+
+    def test_mixed_workload_caches_later_recording_and_keeps_complete_generation(self):
+        self.settings.incoming.mkdir()
+        (self.settings.incoming / "previous.wav").write_bytes(b"synthetic previous")
+        status = Liveness(self.settings.speech_root / "worker-health.json")
+        self.addCleanup(status.close)
+        backend = SelectiveBackend()
+        self.exercise_pipeline(backend, status)
+        current = self.settings.sanitized / "current"
+        previous = current.readlink()
+        manifest_path = self.settings.sanitized / "manifest.json"
+        manifest = manifest_path.read_bytes()
+
+        (self.settings.incoming / "a-bad.wav").write_bytes(b"synthetic rejection")
+        later = self.settings.incoming / "z-good.wav"
+        later.write_bytes(b"synthetic later")
+        with self.assertRaises(SystemExit) as caught:
+            self.exercise_pipeline(backend, status, once=True)
+        self.assertEqual(caught.exception.code, 1)
+        self.assertIsNotNone(
+            speech_client.load_result(
+                self.settings.speech_root, file_revision(str(later)), publisher.speech_options()
+            )
+        )
+        self.assertEqual(current.readlink(), previous)
+        self.assertEqual(manifest_path.read_bytes(), manifest)
+        self.assert_compose_health()
+
+    def test_worker_once_exits_nonzero_for_a_recording_rejection(self):
+        source = self.settings.incoming / "limit.wav"
+        source.parent.mkdir()
+        source.write_bytes(b"synthetic recording")
+        digest = file_revision(str(source))
+        root = self.settings.speech_root
+        reference = speech_client.stage_recording(root, source, digest, "wav", 1024)
+        speech_client.ensure_requested(root, digest, TranscriptionOptions(), reference)
+        result = subprocess.run(
+            [sys.executable, "-m", "karpathy_wiki_speech", "--once"],
+            env=os.environ
+            | {"SPEECH_BACKEND": "fake", "SPEECH_MAX_BYTES": "1", "SPEECH_ROOT": str(root)},
+            capture_output=True,
+            check=False,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(b"LimitExceededError", result.stderr)
+        self.assert_compose_health(audio=1)
+        self.assertIsNone(read_healthy(root / "worker-health.json")["last_success_at"])
+
+    def test_worker_result_write_failure_blocks_both_checks_and_survives_audio_restart(self):
+        self.settings.incoming.mkdir()
+        (self.settings.incoming / "valid.wav").write_bytes(b"synthetic recording")
+        status = Liveness(self.settings.speech_root / "worker-health.json")
+        self.addCleanup(status.close)
+        backend = worker.FakeBackend()
+        with patch.object(worker, "write_result", side_effect=PermissionError("synthetic failure")):
+            self.exercise_pipeline(backend, status)
+        # Empty polls must not clear the system failure that rejected the only request.
+        self.speech_poll(status, backend)
+        self.assert_compose_health(audio=1, speech=1)
+        with closing(StateStore.open(self.state_path)) as store:
+            job = self.current_job(store)
+            self.assertEqual(job.last_error, "publication:SourceOperationalError")
+        status.close()
+        restarted = Liveness(status.path)
+        self.addCleanup(restarted.close)
+        self.speech_poll(restarted, backend)
+        self.settings.health_path.unlink()
+        self.run_audio(synchronize=lambda *args, **kwargs: self.assert_compose_health(audio=1))
+        self.assert_compose_health(audio=1)
+
+    def test_publication_write_failure_remains_blocking_alongside_recording_rejection(self):
+        source = self.settings.incoming / "a-bad.wav"
+        source.parent.mkdir()
+        source.write_bytes(b"synthetic rejection")
+        (source.parent / "z-good.wav").write_bytes(b"synthetic success")
+        status = Liveness(self.settings.speech_root / "worker-health.json")
+        self.addCleanup(status.close)
+        private_path = str(source.with_name("PRIVATE_PUBLICATION_PATH"))
+        with (
+            patch.object(
+                publisher,
+                "write_generation_metadata",
+                side_effect=PermissionError(13, "PRIVATE_PUBLICATION_DETAIL", private_path),
+            ),
+            self.assertLogs(publisher.LOG, level="ERROR") as logs,
+        ):
+            self.exercise_pipeline(SelectiveBackend(), status)
+        self.assertIn("Audio processing failed: PermissionError", logs.output[-1])
+        self.assertNotIn("PRIVATE_PUBLICATION", "\n".join(logs.output))
+        self.assertTrue(all(record.exc_info is None for record in logs.records))
+        self.assert_compose_health(audio=1)
+        self.assertFalse((self.settings.sanitized / "current").exists())
+        with closing(StateStore.open(self.state_path)) as store:
+            job = self.current_job(store)
+            self.assertEqual(job.last_error, "publication:PermissionError")
+
+    def test_published_job_retries_mapping_write_after_restart(self):
+        self.settings.incoming.mkdir()
+        (self.settings.incoming / "valid.wav").write_bytes(b"synthetic recording")
+        status = Liveness(self.settings.speech_root / "worker-health.json")
+        self.addCleanup(status.close)
+        now = 1000
+        save_mapping = publisher.save_mapping
+        with (
+            patch.object(publisher, "time", wraps=publisher.time) as clock,
+            patch("karpathy_wiki_ingest.state._now", side_effect=lambda: now),
+            patch.object(
+                publisher, "publish_generation", wraps=publisher.publish_generation
+            ) as publish,
+            patch.object(publisher, "save_mapping", side_effect=PermissionError) as persist,
+        ):
+            clock.time.side_effect = lambda: now
+            self.exercise_pipeline(worker.FakeBackend(), status)
+            active = (self.settings.sanitized / "current").readlink()
+            manifest = (self.settings.sanitized / "manifest.json").read_bytes()
+            source_ids = publisher.load_mapping(self.settings.mapping)
+            self.assertIn("valid.wav", source_ids)
+            self.assert_compose_health(audio=1)
+            with closing(StateStore.open(self.state_path)) as store:
+                job = self.current_job(store)
+                self.assertEqual(
+                    (job.state, job.attempts, job.next_attempt_at), ("pending", 1, 1060)
+                )
+                self.assertEqual(job.last_error, "publication:PermissionError")
+
+            def restart():
+                self.settings.health_path.unlink()
+                self.run_audio(
+                    synchronize=lambda *args, **kwargs: self.assert_compose_health(audio=1)
+                )
+
+            now = 1059
+            restart()
+            persist.assert_called_once()
+            self.assert_compose_health(audio=1)
+
+            now = 1060
+            restart()
+            self.assertEqual(persist.call_count, 2)
+            self.assert_compose_health(audio=1)
+            self.assertIsNone(read_live(self.settings.health_path)["last_success_at"])
+            with closing(StateStore.open(self.state_path)) as store:
+                job = store.job(job.id)
+                self.assertEqual(
+                    (job.state, job.attempts, job.next_attempt_at), ("pending", 2, 1180)
+                )
+                self.assertEqual(job.last_error, "publication:PermissionError")
+
+            now = 1180
+            persist.side_effect = save_mapping
+            restart()
+            self.assertEqual(persist.call_count, 3)
+            self.assertEqual(persist.call_args.args, (self.settings.mapping, source_ids))
+            self.assert_compose_health()
+            self.assertIsNotNone(read_healthy(self.settings.health_path)["last_success_at"])
+            publish.assert_called_once()
+            self.assertEqual((self.settings.sanitized / "current").readlink(), active)
+            self.assertEqual((self.settings.sanitized / "manifest.json").read_bytes(), manifest)
+            self.assertEqual(publisher.load_mapping(self.settings.mapping), source_ids)
+            with closing(StateStore.open(self.state_path)) as store:
+                job = store.job(job.id)
+                self.assertEqual((job.state, job.attempts), ("succeeded", 3))
+
+    def test_inventory_quarantine_cannot_clear_a_durable_publication_fault(self):
+        source = self.settings.incoming / "valid.wav"
+        source.parent.mkdir()
+        source.write_bytes(b"synthetic recording")
+        status = Liveness(self.settings.speech_root / "worker-health.json")
+        self.addCleanup(status.close)
+        backend = SelectiveBackend()
+        with patch.object(publisher, "save_mapping", side_effect=PermissionError) as persist:
+            self.exercise_pipeline(backend, status)
+            self.assert_compose_health(audio=1)
+            with closing(StateStore.open(self.state_path)) as store:
+                original = self.current_job(store)
+                self.assertEqual(original.last_error, "publication:PermissionError")
+
+            source.write_bytes(b"synthetic rejection")
+            self.exercise_pipeline(backend, status)
+            self.assert_compose_health(audio=1)
+            persist.assert_called_once()
+            with closing(StateStore.open(self.state_path)) as store:
+                rejected = self.current_job(store)
+                self.assertEqual(rejected.last_error, "quarantined:1")
+                self.assertEqual(store.job(original.id).state, "superseded")
+
+            self.settings.health_path.unlink()
+            self.run_audio(synchronize=lambda *args, **kwargs: self.assert_compose_health(audio=1))
+            self.assert_compose_health(audio=1)
+            self.assertIsNone(read_live(self.settings.health_path)["last_success_at"])
+            persist.assert_called_once()
+
+        # Returning to the original inventory can finish the interrupted write.
+        source.write_bytes(b"synthetic recording")
+        self.exercise_pipeline(backend, status)
+        self.assert_compose_health()
+        self.assertIsNotNone(read_healthy(self.settings.health_path)["last_success_at"])
+
+        # A later recording rejection does not resurrect the resolved fault.
+        source.write_bytes(b"synthetic rejection")
+        self.settings.health_path.unlink()
+        self.exercise_pipeline(
+            backend, status, synchronize=lambda *args, **kwargs: self.assert_compose_health()
+        )
+        self.assert_compose_health()
+
+    def test_unavailable_mapping_blocks_startup_before_sync(self):
+        status = Liveness(self.settings.speech_root / "worker-health.json")
+        self.addCleanup(status.close)
+        self.speech_poll(status, worker.FakeBackend())
+        self.settings = replace(
+            self.settings, mapping=self.settings.mapping.with_name("PRIVATE_AUDIO_MAPPING")
+        )
+        self.settings.mapping.mkdir()
+        (self.settings.mapping / "sources.json").mkdir()
+        synchronize = Mock()
+        with self.assertLogs(publisher.LOG, level="ERROR") as logs:
+            self.run_audio(synchronize=synchronize)
+        self.assertEqual(
+            logs.output,
+            ["ERROR:karpathy-wiki-audio:Audio source mapping read failed: IsADirectoryError"],
+        )
+        self.assertNotIn(str(self.settings.mapping), "\n".join(logs.output))
+        self.assertIsNone(logs.records[0].exc_info)
+        synchronize.assert_not_called()
+        self.assertTrue(read_live(self.settings.health_path)["blocking_failure"])
+        self.assert_compose_health(audio=1)
 
     def test_fresh_store_does_not_scan_backlog_before_readiness(self):
         assert self.settings.state_path is not None
@@ -377,7 +740,12 @@ class StartupTests(unittest.TestCase):
                 if state == "succeeded":
                     store.complete(lease.id)
                 else:
-                    store.fail(lease.id, "quarantined:1", max_attempts=1 if state == "dead" else 5)
+                    error = (
+                        "quarantined:1"
+                        if state in ("superseded", "historical")
+                        else "publication:OSError"
+                    )
+                    store.fail(lease.id, error, max_attempts=1 if state == "dead" else 5)
                     if state == "superseded":
                         store.supersede(job.id)
                     elif state == "leased":
@@ -449,6 +817,8 @@ class StartupTests(unittest.TestCase):
                 self.assertIn(type(error).__name__, "\n".join(logs.output))
                 self.assertNotIn("PRIVATE_", "\n".join(logs.output))
                 self.assertTrue(all(record.exc_info is None for record in logs.records))
+                with self.assertRaises(RuntimeError):
+                    read_healthy(self.settings.health_path)
 
     def test_broken_state_stays_unhealthy_during_long_work(self):
         def sync(*args, **kwargs):
