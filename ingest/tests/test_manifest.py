@@ -11,6 +11,7 @@ import unittest
 from pathlib import Path
 
 from karpathy_wiki_ingest.manifest import (
+    AUDIO_MANIFEST_VERSION,
     MANIFEST_CONTRACT,
     MANIFEST_FILENAME,
     MANIFEST_VERSION,
@@ -21,17 +22,26 @@ from karpathy_wiki_ingest.manifest import (
 from karpathy_wiki_ingest_paperless import SOURCE_FORMAT_VERSION
 
 ROOT = Path(__file__).resolve().parents[2]
-CONTRACT_DIRECTORY = ROOT / "contracts" / "provider-manifest" / "v1"
+MANIFEST_CONTRACTS = ROOT / "contracts" / "provider-manifest"
+CONTRACT_DIRECTORY = MANIFEST_CONTRACTS / "v1"
 CONTRACT = json.loads((CONTRACT_DIRECTORY / "contract.json").read_text(encoding="utf-8"))
-FIXTURES = json.loads(
-    (CONTRACT_DIRECTORY / "fixtures" / "manifests.json").read_text(encoding="utf-8")
-)
+FIXTURES = [
+    json.loads(
+        (MANIFEST_CONTRACTS / version / "fixtures" / "manifests.json").read_text(encoding="utf-8")
+    )
+    for version in ("v1", "v2")
+]
 
 
 class ManifestContractTests(unittest.TestCase):
     def test_contract_version_is_supported(self):
         self.assertEqual(CONTRACT["contract"], "karpathy-wiki-provider-manifest")
         self.assertEqual(CONTRACT["version"], MANIFEST_VERSION)
+        audio = json.loads(
+            (MANIFEST_CONTRACTS / "v2" / "contract.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(audio["contract"], MANIFEST_CONTRACT)
+        self.assertEqual(audio["version"], AUDIO_MANIFEST_VERSION)
 
     def test_implementation_matches_the_declared_file_and_contract(self):
         self.assertEqual(CONTRACT["file"], MANIFEST_FILENAME)
@@ -69,7 +79,7 @@ class ManifestContractTests(unittest.TestCase):
 
 class ManifestFixtureTests(unittest.TestCase):
     def test_cases(self):
-        for case in FIXTURES["cases"]:
+        for case in (case for fixtures in FIXTURES for case in fixtures["cases"]):
             with self.subTest(case=case["name"]):
                 if case["valid"]:
                     self.assertEqual(

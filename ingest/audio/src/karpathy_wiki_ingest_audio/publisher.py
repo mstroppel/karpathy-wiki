@@ -17,8 +17,8 @@ One cycle:
    successful generation active and reports content-free errors.
 
 The cycle is a durable, idempotent job in the shared state store, keyed by
-the upstream inventory, the redaction fingerprint, and the speech
-processing identity, so re-submission never executes the same work twice.
+the upstream inventory and the redaction fingerprint, so an update to
+speech processing cannot restart publication work.
 """
 
 from __future__ import annotations
@@ -44,11 +44,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from karpathy_wiki_ingest.contract import REVISION_RE, parse_frontmatter_fields
 from karpathy_wiki_ingest.manifest import (
+    AUDIO_MANIFEST_VERSION,
     MANIFEST_FILENAME,
     ManifestItem,
     build_manifest,
     check_relative_path,
+    validate_manifest,
     write_manifest,
 )
 from karpathy_wiki_ingest.shared import (
@@ -60,6 +63,8 @@ from karpathy_wiki_ingest.shared import (
 )
 from karpathy_wiki_ingest.state import (
     JOB_DEAD,
+    JOB_LEASED,
+    JOB_PENDING,
     JOB_SUCCEEDED,
     JOB_SUPERSEDED,
     Job,
@@ -69,17 +74,24 @@ from karpathy_wiki_ingest.state import (
 from karpathy_wiki_ingest_audio.connector import audio_inventory, probe, synchronize
 from karpathy_wiki_ingest_audio.identity import load_mapping, resolve_identity, save_mapping
 from karpathy_wiki_ingest_audio.redaction import redact_transcript
-from karpathy_wiki_ingest_audio.render import render_transcript_document
+from karpathy_wiki_ingest_audio.render import (
+    render_transcript_document,
+    rendered_title_and_transcript,
+)
 from karpathy_wiki_ingest_audio.speech_client import (
+    PublishedSpeechUnavailable,
     SpeechProcessingError,
     SpeechTimeoutError,
     await_result,
     clear_failure,
     ensure_requested,
+    load_published_result,
     load_result,
+    requested_options,
     stage_recording,
     wait_for_worker,
 )
+from karpathy_wiki_speech.cache import current_worker_identity, options_key
 from karpathy_wiki_speech.liveness import Liveness, positive_seconds
 from karpathy_wiki_speech.types import (
     DEFAULT_LIMITS,
@@ -102,6 +114,8 @@ STAGING_MARKER = ".in-progress"
 TRANSCRIPT_DIRECTORY = "recordings"
 
 RENDERER_VERSION = 3
+METADATA_REVIEW = "audio_metadata_review"
+SPEECH_JOB_PREFIX = "audio-generation:"
 PUBLICATION_ERROR_PREFIX = "publication:"
 
 
@@ -154,6 +168,34 @@ class SourceWork:
     source_id: str
     relative: str
     audio_sha256: str
+
+    @property
+    def audio_fingerprint(self) -> str:
+        return digest(f"{self.source_id}:{self.audio_sha256}")
+
+
+@dataclass(frozen=True)
+class PublishedGeneration:
+    directory: Path
+    metadata: dict[str, Any]
+    items: dict[str, dict[str, Any]]
+    metadata_reviews: set[str]
+    revoked: set[str]
+
+    def document(self, item: dict[str, Any]) -> tuple[str, int]:
+        origin = item["frontmatter"].get("source_path")
+        if item["source_path"] != source_path_of(self.directory.name, origin):
+            raise ValueError("audio manifest does not describe the active generation")
+        with (self.directory / transcript_path_of(origin)).open("rb") as stream:
+            data = stream.read()
+            written_at_ns = os.fstat(stream.fileno()).st_mtime_ns
+        if hashlib.sha256(data).hexdigest() != item.get("source_sha256", item["source_revision"]):
+            raise ValueError("published audio document digest does not match the manifest")
+        return data.decode("utf-8"), written_at_ns
+
+
+def digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def new_generation_id() -> str:
@@ -210,22 +252,6 @@ def speech_options() -> TranscriptionOptions:
     )
 
 
-def requested_options_identity(options: TranscriptionOptions, speech_root: Path) -> str:
-    """Include the active worker configuration in publication and durable job identity."""
-    from karpathy_wiki_speech.cache import current_worker_identity, options_key
-
-    worker = current_worker_identity(speech_root)
-    if worker is None:
-        raise RuntimeError("the speech worker has not announced its processing identity")
-    return options_key(
-        {
-            "language": options.language,
-            "diarize": options.diarize,
-            "worker": worker,
-        }
-    )
-
-
 def _int_env(name: str, default: int) -> int:
     value = os.getenv(name, "").strip()
     return positive_seconds(name, default) if value else default
@@ -259,6 +285,9 @@ def transcribe_source(
     result = load_result(speech_root, work.audio_sha256, options)
     if result is not None:
         return result
+    worker = current_worker_identity(speech_root)
+    if worker is None:
+        raise RuntimeError("the speech worker has not announced its processing identity")
     snapshot_file = snapshot / work.relative
     extension = work.relative.rsplit(".", 1)[-1].lower()
     audio_reference = stage_recording(
@@ -271,18 +300,70 @@ def transcribe_source(
     clear_failure(speech_root, work.audio_sha256, options)
     ensure_requested(speech_root, work.audio_sha256, options, audio_reference)
     try:
-        return await_result(
+        result = await_result(
             speech_root,
             work.audio_sha256,
             options,
             timeout_seconds,
             poll_seconds=max(timeout_seconds // 120, 2),
         )
+        if current_worker_identity(speech_root) != worker:
+            raise RuntimeError("speech worker changed during the request; retry the cycle")
+        return result
     except SpeechTimeoutError:
         LOG.error("Speech worker did not answer for source %s", work.source_id)
         raise SpeechTimeoutError(
             "the local speech worker did not answer before the cycle timeout"
         ) from None
+
+
+def published_result(
+    previous: PublishedGeneration,
+    work: SourceWork,
+    document: str,
+    document_written_at_ns: int,
+    speech_root: Path,
+) -> TranscriptionResult | None:
+    """Return the accepted result or identify a genuinely changed recording."""
+    references = previous.metadata.get("speech_results")
+    if "speech_results" in previous.metadata:
+        record = references.get(work.source_id) if isinstance(references, dict) else None
+        if not isinstance(record, dict):
+            raise PublishedSpeechUnavailable("published recording has no speech reference")
+        fingerprint, reference = record.get("audio_fingerprint"), record.get("result")
+        if (
+            not isinstance(fingerprint, str)
+            or not REVISION_RE.fullmatch(fingerprint)
+            or not isinstance(reference, str)
+            or not REVISION_RE.fullmatch(reference)
+        ):
+            raise PublishedSpeechUnavailable("published recording has an invalid speech reference")
+        if fingerprint != work.audio_fingerprint:
+            return None
+        options = {}
+    else:
+        fields = parse_frontmatter_fields(document)
+        old_hash = fields.get("source_audio_sha256")
+        if not isinstance(old_hash, str) or not REVISION_RE.fullmatch(old_hash):
+            raise PublishedSpeechUnavailable("published audio hash is unavailable")
+        if old_hash != work.audio_sha256:
+            return None
+        reference = None
+        encoded_options = fields.get("speech_options")
+        if not isinstance(encoded_options, str):
+            raise PublishedSpeechUnavailable("published speech options are unavailable")
+        options = json.loads(encoded_options)
+        if not isinstance(options, dict) or not {"diarize", "language"} <= options.keys():
+            raise PublishedSpeechUnavailable("published speech options are unavailable")
+    return load_published_result(
+        speech_root,
+        work.audio_sha256,
+        reference=reference,
+        published_options=options,
+        published_speech_identity=previous.metadata.get("speech_identity"),
+        published_at=previous.metadata.get("created_at"),
+        document_written_at_ns=document_written_at_ns,
+    )
 
 
 def sanitize_into_generation(
@@ -296,7 +377,7 @@ def sanitize_into_generation(
     source_ids: dict[str, str],
     mapping: Path,
     limits: TranscriptionLimits,
-    previous_revisions: dict[str, str],
+    previous: PublishedGeneration | None,
     quarantine: Path,
     speech_timeout: int,
     *,
@@ -304,7 +385,7 @@ def sanitize_into_generation(
     status: Liveness | None = None,
     phase_timeout: int = 600,
     write_fence: WriteFence = nullcontext,
-) -> tuple[list[ManifestItem], int, int]:
+) -> tuple[list[ManifestItem], dict[str, dict[str, str]], list[dict[str, str]], int, int]:
     """Render, redact, and validate every source into the fresh generation.
 
     Record content-free quarantine diagnostics and finish processing the
@@ -312,6 +393,8 @@ def sanitize_into_generation(
     so it blocks readiness as well as publication.
     """
     items: list[ManifestItem] = []
+    speech_results: dict[str, dict[str, str]] = {}
+    reviews: list[dict[str, str]] = []
     failed = 0
     operational_failure = False
     changed = 0
@@ -331,30 +414,67 @@ def sanitize_into_generation(
             if target.exists():
                 raise ValueError("redacted transcript path collision")
             stage = "speech"
-            if status is not None:
-                status.enter("speech_wait", speech_timeout)
-            result = transcribe_source(work, snapshot, speech_root, options, limits, speech_timeout)
+            prior = previous.items.get(work.source_id) if previous is not None else None
+            prior_document = None
+            accepted = None
+            if previous is not None and prior is not None:
+                prior_document, written_at_ns = previous.document(prior)
+                accepted = published_result(
+                    previous, work, prior_document, written_at_ns, speech_root
+                )
+            result = accepted
+            if result is None:
+                if status is not None:
+                    status.enter("speech_wait", speech_timeout)
+                result = transcribe_source(
+                    work, snapshot, speech_root, options, limits, speech_timeout
+                )
+            if result.cache_identity is None:
+                raise PublishedSpeechUnavailable("speech result has no verified reference")
             if status is not None:
                 status.enter("rendering", phase_timeout)
-            stage = "transcript_redaction"
-            segments, counts = redact_transcript(result.segments, anonymizer)
-            stage = "rendering"
-            document = render_transcript_document(
-                title=safe_title,
-                language=result.language,
-                origin=safe_origin,
-                audio_sha256=work.audio_sha256,
-                segments=segments,
-                backend=result.backend,
-                model=result.model,
-                options=dict(result.options),
-                counts=counts,
-            )
-            # The full rendered document is the final redaction surface:
-            # frontmatter, provenance, and every rendered entry must pass.
-            stage = "document_redaction"
-            output, _ = anonymizer.anonymize(document)
-            revision = hashlib.sha256(output.encode("utf-8")).hexdigest()
+            if (
+                accepted is not None
+                and previous is not None
+                and prior is not None
+                and prior_document is not None
+                and previous.metadata.get("redaction_fingerprint") == anonymizer.fingerprint
+                and previous.metadata.get("renderer_version") == RENDERER_VERSION
+                and prior["frontmatter"]["source_path"] == safe_origin
+            ):
+                output = prior_document
+            else:
+                stage = "transcript_redaction"
+                segments, counts = redact_transcript(result.segments, anonymizer)
+                stage = "rendering"
+                document = render_transcript_document(
+                    title=safe_title,
+                    language=result.language,
+                    origin=safe_origin,
+                    audio_sha256=work.audio_sha256,
+                    segments=segments,
+                    backend=result.backend,
+                    model=result.model,
+                    options=result.options,
+                    counts=counts,
+                )
+                stage = "document_redaction"
+                output, _ = anonymizer.anonymize(document)
+            stage = "transcript_comparison"
+            heading, transcript = rendered_title_and_transcript(output)
+            revision = digest(transcript)
+            if previous is not None and prior is not None and prior_document is not None:
+                previous_heading, previous_transcript = rendered_title_and_transcript(
+                    prior_document
+                )
+                if transcript == previous_transcript:
+                    revision = prior["source_revision"]
+                    if (
+                        heading != previous_heading
+                        or safe_origin != prior["frontmatter"]["source_path"]
+                        or work.source_id in previous.metadata_reviews
+                    ):
+                        reviews.append({"source_key": work.source_id, "error": METADATA_REVIEW})
             stage = "output_write"
             atomic_write(target, output)
             items.append(
@@ -370,9 +490,14 @@ def sanitize_into_generation(
                         "source_revision": revision,
                     },
                     claim={"audio_source_id": work.source_id},
+                    source_sha256=digest(output),
                 )
             )
-            if previous_revisions.get(work.source_id) != revision:
+            speech_results[work.source_id] = {
+                "audio_fingerprint": work.audio_fingerprint,
+                "result": result.cache_identity,
+            }
+            if prior is None or prior["source_revision"] != revision:
                 changed += 1
             stage = "quarantine_cleanup"
             with write_fence():
@@ -415,7 +540,7 @@ def sanitize_into_generation(
             )
     if operational_failure:
         raise SourceOperationalError(failed)
-    return items, changed, failed
+    return items, speech_results, reviews, changed, failed
 
 
 def inventory_fingerprint(inventory: dict[str, str]) -> str:
@@ -429,15 +554,17 @@ def write_generation_metadata(
     generation_name: str,
     fingerprint: str,
     inventory: dict[str, str],
-    speech_identity: str,
+    speech_results: dict[str, dict[str, str]],
+    job_id: str | None,
 ) -> None:
     metadata = {
         "generation": generation_name,
         "created_at": int(time.time()),
         "redaction_fingerprint": fingerprint,
-        "speech_identity": speech_identity,
+        "speech_results": speech_results,
         "inventory_fingerprint": inventory_fingerprint(inventory),
         "renderer_version": RENDERER_VERSION,
+        "job_id": job_id,
     }
     atomic_write(
         staging / GENERATION_METADATA_FILENAME,
@@ -522,44 +649,54 @@ def swap_active(sanitized: Path, generation: Path) -> None:
     os.replace(temporary, active)
 
 
-def read_active_revisions(sanitized: Path) -> dict[str, str]:
-    """Revision map of the currently published generation, keyed by source ID."""
-    try:
-        payload = json.loads((sanitized / MANIFEST_FILENAME).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    items = payload.get("items") if isinstance(payload, dict) else None
-    if not isinstance(items, list):
-        return {}
-    revisions: dict[str, str] = {}
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        source_key = item.get("source_key")
-        revision = item.get("source_revision")
-        if isinstance(source_key, str) and isinstance(revision, str):
-            revisions[source_key] = revision
-    return revisions
+def read_publication(sanitized: Path) -> PublishedGeneration | None:
+    active = active_generation(sanitized)
+    if active is None and not (sanitized / MANIFEST_FILENAME).exists():
+        return None
+    payload = validate_manifest(
+        json.loads((sanitized / MANIFEST_FILENAME).read_text(encoding="utf-8")), SOURCE_NAME
+    )
+    # The manifest is the commit visible to wiki readers. If a cycle died
+    # after swapping current, recover from the generation it still names.
+    directories = {Path(item["source_path"]).parts[:2] for item in payload["items"]}
+    generation = active
+    if directories:
+        if len(directories) != 1:
+            raise ValueError("audio manifest spans multiple generations")
+        directory = directories.pop()
+        if len(directory) != 2 or directory[0] != GENERATIONS_DIRECTORY:
+            raise ValueError("audio manifest has an invalid generation path")
+        generation = sanitized.joinpath(*directory)
+    elif generation is None:
+        raise ValueError("published audio manifest has no active generation")
+    metadata = json.loads((generation / GENERATION_METADATA_FILENAME).read_text(encoding="utf-8"))
+    if (
+        not isinstance(metadata, dict)
+        or metadata.get("generation") != generation.name
+        or payload.get("wiki_root") != WIKI_ROOT
+    ):
+        raise ValueError("invalid active audio generation")
+    return PublishedGeneration(
+        directory=generation,
+        metadata=metadata,
+        items={item["source_key"]: item for item in payload["items"]},
+        metadata_reviews={
+            entry["source_key"]
+            for entry in payload.get("errors", [])
+            if entry["error"] == METADATA_REVIEW and "source_key" in entry
+        },
+        revoked={entry["source_key"] for entry in payload.get("revoked", [])},
+    )
 
 
 def revocations(
     items: list[ManifestItem],
-    previous_revisions: dict[str, str],
-    sanitized: Path,
+    previous: PublishedGeneration | None,
 ) -> list[dict[str, Any]]:
     """Retain removal tombstones until their sources become live again."""
-    published = set(previous_revisions)
-    try:
-        payload = json.loads((sanitized / MANIFEST_FILENAME).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        payload = {}
-    previous_revoked = payload.get("revoked", []) if isinstance(payload, dict) else []
-    if isinstance(previous_revoked, list):
-        published.update(
-            entry["source_key"]
-            for entry in previous_revoked
-            if isinstance(entry, dict) and isinstance(entry.get("source_key"), str)
-        )
+    if previous is None:
+        return []
+    published = previous.items.keys() | previous.revoked
     live = {item.source_key for item in items}
     return [
         {"source_key": source_id, "claim": {"audio_source_id": source_id}}
@@ -587,7 +724,7 @@ def publish_generation(
     on_publish: Callable[[Path], None] | None = None,
 ) -> tuple[int, int]:
     """Build a complete generation and publish it in one atomic step."""
-    speech_identity = requested_options_identity(options, speech_root)
+    worker = current_worker_identity(speech_root)
     generations = sanitized / GENERATIONS_DIRECTORY
     staging = generations / f"{STAGING_PREFIX}{os.urandom(8).hex()}"
     generation = generations / new_generation_id()
@@ -610,14 +747,14 @@ def publish_generation(
             discard_generation(entry)
             LOG.warning("Discarded abandoned generation staging %s", entry.name)
         refresh_mapping(mapping, source_ids)
-        previous_revisions = read_active_revisions(sanitized)
+        previous = read_publication(sanitized)
         for report in sorted(quarantine.rglob("*.error")):
             report.unlink(missing_ok=True)
         staging.mkdir()
         marker.touch()
 
     try:
-        items, changed, failed = sanitize_into_generation(
+        items, speech_results, reviews, changed, failed = sanitize_into_generation(
             snapshot,
             staging,
             generation.name,
@@ -628,7 +765,7 @@ def publish_generation(
             source_ids,
             mapping,
             limits,
-            previous_revisions,
+            previous,
             quarantine,
             speech_timeout,
             job_id=job_id,
@@ -643,7 +780,8 @@ def publish_generation(
             generation.name,
             anonymizer.fingerprint,
             inventory,
-            speech_identity,
+            speech_results,
+            job_id,
         )
         if failed:
             # A generation is all-or-nothing: the last successful generation
@@ -652,9 +790,9 @@ def publish_generation(
             shutil.rmtree(staging, ignore_errors=True)
             return 0, failed
         with staging_fence():
-            if requested_options_identity(options, speech_root) != speech_identity:
+            if current_worker_identity(speech_root) != worker:
                 raise RuntimeError("speech worker changed during publication; retry the cycle")
-            previous = active_generation(sanitized)
+            previous_active = active_generation(sanitized)
             marker.unlink()
             staging.rename(generation)
             swap_active(sanitized, generation)
@@ -664,15 +802,16 @@ def publish_generation(
                     build_manifest(
                         SOURCE_NAME,
                         items,
-                        revoked=revocations(items, previous_revisions, sanitized),
-                        errors=[],
+                        revoked=revocations(items, previous),
+                        errors=reviews,
                         wiki_root=WIKI_ROOT,
+                        version=AUDIO_MANIFEST_VERSION,
                     ),
                 )
             except BaseException:
                 # Roll back before releasing the fence to a competing publisher.
-                if previous is not None and previous.is_dir():
-                    swap_active(sanitized, previous)
+                if previous_active is not None and previous_active.is_dir():
+                    swap_active(sanitized, previous_active)
                 else:
                     (sanitized / ACTIVE_SYMLINK).unlink(missing_ok=True)
                 shutil.rmtree(generation, ignore_errors=True)
@@ -689,67 +828,48 @@ def publish_generation(
 def cycle_idempotency_key(
     fingerprint: str,
     inventory: dict[str, str],
-    speech_identity: str,
+    *,
+    speech_identity: str | None = None,
 ) -> str:
-    """Stable identity of a cycle: upstream revisions, redactions, speech config."""
-    encoded = json.dumps(
-        {
-            "fingerprint": fingerprint,
-            "inventory": inventory,
-            "speech": speech_identity,
-        },
-        ensure_ascii=False,
-        sort_keys=True,
-    ).encode("utf-8")
-    return f"audio-generation:{hashlib.sha256(encoded).hexdigest()}"
+    """Stable identity of a cycle: upstream revisions and redactions."""
+    inputs: dict[str, object] = {"fingerprint": fingerprint, "inventory": inventory}
+    prefix = "audio-publication:"
+    if speech_identity is not None:
+        # Reproduce an existing key for lookup only. New jobs never bind the worker.
+        inputs["speech"] = speech_identity
+        prefix = SPEECH_JOB_PREFIX
+    return f"{prefix}{digest(json.dumps(inputs, ensure_ascii=False, sort_keys=True))}"
 
 
-def matching_generation(
+def matching_publication(
     sanitized: Path,
     anonymizer: TargetedAnonymizer,
     inventory: dict[str, str],
-    speech_identity: str,
-) -> Path | None:
+) -> PublishedGeneration | None:
     """Return the active generation if it already publishes this exact cycle."""
-    generation = active_generation(sanitized)
-    if generation is None:
-        return None
     try:
-        metadata = json.loads(
-            (generation / GENERATION_METADATA_FILENAME).read_text(encoding="utf-8")
-        )
+        previous = read_publication(sanitized)
     except (OSError, ValueError):
         return None
+    if previous is None or previous.directory != active_generation(sanitized):
+        return None
+    metadata = previous.metadata
+    generation = previous.directory
     if (
         metadata.get("redaction_fingerprint") != anonymizer.fingerprint
-        or metadata.get("speech_identity") != speech_identity
         or metadata.get("inventory_fingerprint") != inventory_fingerprint(inventory)
         or metadata.get("renderer_version") != RENDERER_VERSION
     ):
-        return None
-    try:
-        payload = json.loads((sanitized / MANIFEST_FILENAME).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if payload.get("source") != SOURCE_NAME or payload.get("wiki_root") != WIKI_ROOT:
-        return None
-    items = payload.get("items") if isinstance(payload, dict) else None
-    if not isinstance(items, list):
         return None
     files = {
         path.relative_to(generation).as_posix(): file_revision(str(path))
         for path in generation.rglob("*")
         if path.is_file() and path != generation / GENERATION_METADATA_FILENAME
     }
-    if len(items) != len(files):
+    if len(previous.items) != len(files):
         return None
     parsed: dict[str, str] = {}
-    for item in items:
-        if not isinstance(item, dict):
-            return None
-        source_key = item.get("source_key")
-        if not isinstance(source_key, str) or not source_key or source_key in parsed:
-            return None
+    for item in previous.items.values():
         frontmatter = item.get("frontmatter")
         if not isinstance(frontmatter, dict):
             return None
@@ -762,10 +882,10 @@ def matching_generation(
             return None
         if item.get("source_path") != source_path_of(generation.name, origin):
             return None
-        if item.get("source_revision") != files[relative]:
+        if item.get("source_sha256", item["source_revision"]) != files[relative]:
             return None
         parsed[relative] = files[relative]
-    return generation if parsed == files else None
+    return previous if parsed == files else None
 
 
 def record_generation(
@@ -846,20 +966,76 @@ def publish_with_heartbeat(
     return result
 
 
-def obsolete_jobs(store: StateStore, current_job_id: str) -> Iterator[Job]:
+def obsolete_jobs(store: StateStore, current_job_id: str, inventory_key: str) -> Iterator[Job]:
     for pending in store.pending_jobs("ingest"):
-        if pending.id != current_job_id and pending.payload.get("provider") == SOURCE_NAME:
-            yield pending
+        # A previous speech-dependent job may match a snapshot that returns
+        # later. Its key doesn't let us prove that its inventory is obsolete.
+        if (
+            pending.id == current_job_id
+            or pending.idempotency_key == inventory_key
+            or pending.payload.get("provider") != SOURCE_NAME
+            or (pending.idempotency_key or "").startswith(SPEECH_JOB_PREFIX)
+        ):
+            continue
+        yield pending
 
 
 def supersede_lost_inputs(
-    store: StateStore, current_job_id: str, *, lease_id: str, now: int | None
+    store: StateStore, current_job_id: str, inventory_key: str, *, lease_id: str, now: int | None
 ) -> None:
-    for pending in obsolete_jobs(store, current_job_id):
+    for pending in obsolete_jobs(store, current_job_id, inventory_key):
         store.supersede(pending.id, now=now, lease_id=lease_id)
         LOG.info(
             "Superseded audio ingest job %s: its upstream inventory no longer exists", pending.id
         )
+
+
+class UncertainAudioJob(RuntimeError):
+    """The snapshot may already have an unresolved job under an unknown speech identity."""
+
+
+def existing_publication_job(
+    store: StateStore,
+    sanitized: Path,
+    speech_root: Path,
+    anonymizer: TargetedAnonymizer,
+    options: TranscriptionOptions,
+    inventory: dict[str, str],
+) -> Job | None:
+    current_job = store.job_by_idempotency_key(
+        cycle_idempotency_key(anonymizer.fingerprint, inventory)
+    )
+    if current_job is not None and current_job.state == JOB_DEAD:
+        return current_job
+    older_jobs = [
+        job
+        for job in store.unresolved_ingest_jobs(SOURCE_NAME)
+        if (job.idempotency_key or "").startswith(SPEECH_JOB_PREFIX)
+        and job.payload.get("upstream_files") == len(inventory)
+    ]
+    if not older_jobs:
+        return current_job
+
+    previous = read_publication(sanitized)
+    producer = previous.metadata.get("speech_identity") if previous is not None else None
+    worker = current_worker_identity(speech_root)
+    current = options_key({**requested_options(options), "worker": worker}) if worker else None
+    matching_keys = {
+        cycle_idempotency_key(anonymizer.fingerprint, inventory, speech_identity=identity)
+        for identity in (producer, current)
+        if isinstance(identity, str)
+    }
+    matching = [job for job in older_jobs if job.idempotency_key in matching_keys]
+    for job in matching:
+        if job.state == JOB_DEAD:
+            return job
+    # Neither a newer job nor a later publication proves that an older
+    # speech-dependent key with the same file count is unrelated.
+    if current_job is not None and current_job.state in (JOB_PENDING, JOB_LEASED):
+        raise UncertainAudioJob("current and previous jobs may own the same audio inputs")
+    if len(older_jobs) != 1 or len(matching) != 1:
+        raise UncertainAudioJob("an existing audio job may still own the current inputs")
+    return matching[0]
 
 
 def is_recording_quarantine(error: str | None) -> bool:
@@ -897,7 +1073,7 @@ def process_cycle(
 
     Returns ``(changed, failed, degraded)``; behavior mirrors the WebDAV
     plugin's durable model: accepted work keyed by inventory plus redaction
-    fingerprint plus speech identity, backoff on failure, lease fencing,
+    fingerprint, backoff on failure, lease fencing,
     and degraded stateless publication when the store is unavailable.
     """
 
@@ -911,9 +1087,11 @@ def process_cycle(
         limits,
         progress=(lambda: status.enter("inventory", phase_timeout)) if status is not None else None,
     )
-    speech_identity = requested_options_identity(options, speech_root)
 
     def publish_without_store(*, degraded: bool) -> tuple[int, int, bool]:
+        with publication_lock(sanitized):
+            if matching_publication(sanitized, anonymizer, inventory) is not None:
+                return 0, 0, degraded
         changed, failed = publish_generation(
             snapshot,
             sanitized,
@@ -933,34 +1111,60 @@ def process_cycle(
 
     if store is None:
         return publish_without_store(degraded=False)
-    key = cycle_idempotency_key(anonymizer.fingerprint, inventory, speech_identity)
     lease_seconds = max(interval * 2, 300)
+    inventory_key = cycle_idempotency_key(anonymizer.fingerprint, inventory)
     published: tuple[int, int] | None = None
     lease_acquired = False
     try:
         store.expire_leases(now=clock())
-        job, _ = store.enqueue(
-            "ingest",
-            {"provider": SOURCE_NAME, "upstream_files": len(inventory)},
-            idempotency_key=key,
-            now=clock(),
-        )
-        succeeded_matches = False
-        if job.state == JOB_SUCCEEDED:
+        try:
             with publication_lock(sanitized):
-                succeeded_matches = (
-                    matching_generation(sanitized, anonymizer, inventory, speech_identity)
-                    is not None
+                job = existing_publication_job(
+                    store, sanitized, speech_root, anonymizer, options, inventory
                 )
+        except UncertainAudioJob:
+            LOG.error(
+                "Could not identify the inputs of an existing audio job;"
+                " keeping the active generation and retry state (see docs/audio.md)"
+            )
+            if status is not None:
+                status.fail()
+            return 0, 1, False
+        if job is None:
+            job, _ = store.enqueue(
+                "ingest",
+                {"provider": SOURCE_NAME, "upstream_files": len(inventory)},
+                idempotency_key=inventory_key,
+                now=clock(),
+            )
+        speech_bound = (job.idempotency_key or "").startswith(SPEECH_JOB_PREFIX)
+        succeeded_matches = False
+        if job.state == JOB_SUCCEEDED or speech_bound:
+            with publication_lock(sanitized):
+                publication = matching_publication(sanitized, anonymizer, inventory)
+            if publication is not None:
+                if job.state == JOB_SUCCEEDED:
+                    succeeded_matches = True
+                elif job.state != JOB_DEAD and publication.metadata.get("job_id") != job.id:
+                    LOG.error(
+                        "Active audio generation does not establish completion of job %s", job.id
+                    )
+                    if status is not None:
+                        status.fail()
+                    return 0, 1, False
         unresolved = store.unresolved_ingest_failures(
             SOURCE_NAME, error_prefix=PUBLICATION_ERROR_PREFIX
         )
         if unresolved and status is not None:
             status.fail(current_cycle=False)
         # Idle cycles may skip acquiring a lease only if there is no state to update.
-        if not unresolved and succeeded_matches and not any(obsolete_jobs(store, job.id)):
+        if (
+            not unresolved
+            and succeeded_matches
+            and not any(obsolete_jobs(store, job.id, inventory_key))
+        ):
             LOG.info(
-                "Upstream and speech results unchanged; keeping generation %s",
+                "Publication inputs unchanged; keeping generation %s",
                 (job.result or {}).get("generation"),
             )
             return 0, 0, False
@@ -993,7 +1197,7 @@ def process_cycle(
                 status.fail(blocking=bool(unresolved) or is_job_blocking(job.last_error))
             return 0, 1, False
         lease_acquired = True
-        supersede_lost_inputs(store, job.id, lease_id=lease.id, now=now)
+        supersede_lost_inputs(store, job.id, inventory_key, lease_id=lease.id, now=now)
         unresolved = store.unresolved_ingest_failures(
             SOURCE_NAME, error_prefix=PUBLICATION_ERROR_PREFIX
         )
@@ -1003,7 +1207,14 @@ def process_cycle(
         existing = None
         if not (unresolved - {job.id}):
             with publication_lock(sanitized):
-                existing = matching_generation(sanitized, anonymizer, inventory, speech_identity)
+                publication = matching_publication(sanitized, anonymizer, inventory)
+                if publication is not None:
+                    if speech_bound and publication.metadata.get("job_id") != job.id:
+                        store.fail(lease.id, error="publication:UncertainAudioJob", now=now)
+                        if status is not None:
+                            status.fail()
+                        return 0, 1, False
+                    existing = publication.directory
         generation = existing
 
         def remember_generation(path: Path) -> None:
@@ -1131,15 +1342,16 @@ def restore_current_failure(
         limits,
         progress=lambda: status.enter("inventory", environment.phase_timeout),
     )
-    key = cycle_idempotency_key(
-        anonymizer.fingerprint,
-        inventory,
-        requested_options_identity(options, environment.speech_root),
-    )
-    job = store.job_by_idempotency_key(key)
+    try:
+        job = existing_publication_job(
+            store, environment.sanitized, environment.speech_root, anonymizer, options, inventory
+        )
+    except UncertainAudioJob:
+        status.fail()
+        return
     if job is not None and (
         job.state == JOB_DEAD
-        or (job.state not in (JOB_SUCCEEDED, JOB_SUPERSEDED) and job.last_error is not None)
+        or (job.state in (JOB_PENDING, JOB_LEASED) and job.last_error is not None)
     ):
         status.fail(blocking=is_job_blocking(job.last_error), current_cycle=False)
 
@@ -1181,7 +1393,10 @@ def run(once: bool) -> None:
                 options = speech_options()
                 limits = speech_limits()
                 wait_for_worker(environment.speech_root)
-                requested_options_identity(options, environment.speech_root)
+                if current_worker_identity(environment.speech_root) is None:
+                    raise RuntimeError(
+                        "the speech worker has not announced its processing identity"
+                    )
                 operation = "source mapping read"
                 source_ids = load_mapping(mapping)
                 operation = "startup checks"

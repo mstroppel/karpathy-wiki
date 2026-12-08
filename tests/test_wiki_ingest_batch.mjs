@@ -180,6 +180,85 @@ async function fixture(t, count = 3, adapter = 'webdav') {
   return { opts, git, manifest, publish, worker, state }
 }
 
+test('audio batch validates whole files with both manifest digest formats', async (t) => {
+  for (const mode of [
+    'original full hash',
+    'separate digest',
+    'changed metadata during import',
+    'changed claim during import',
+  ]) {
+    await t.test(mode, async (t) => {
+      const f = await fixture(t, 1, 'audio')
+      const [item] = f.manifest.items
+      const sourcePath = path.join(f.opts.sourceRoot, 'audio', item.source_path)
+      const transcript = '[00:00:00-00:00:01] Synthetic source.\n'
+      const source = `# Published title\n\n${transcript}`
+      await writeFile(sourcePath, source)
+      if (mode === 'original full hash') {
+        item.source_revision = sha(source)
+      } else {
+        f.manifest.version = 2
+        item.source_revision = sha(transcript)
+        item.source_sha256 = sha(source)
+      }
+      item.frontmatter.source_revision = item.source_revision
+      await f.publish()
+      const result = await runIngestBatch(f.opts, async (batch) => {
+        if (mode === 'changed metadata during import') {
+          await writeFile(sourcePath, source.replace('Published title', 'Changed title'))
+        } else if (mode === 'changed claim during import') {
+          item.claim = { audio_source_id: 'changed-recording' }
+          await f.publish()
+        }
+        return f.worker(batch)
+      })
+      if (mode === 'changed metadata during import' || mode === 'changed claim during import') {
+        assert.equal(result.ingested, 0)
+        assert.equal(
+          (await f.state(result)).sources[0].blocker,
+          mode === 'changed claim during import' ? 'source_changed' : 'source_digest_mismatch',
+        )
+      } else {
+        assert.equal(result.ingested, 1)
+      }
+    })
+  }
+})
+
+test('audio metadata review leaves new and previously outdated sources importable', async (t) => {
+  for (const existing of [false, true]) {
+    await t.test(existing ? 'outdated source' : 'new source', async (t) => {
+      const f = await fixture(t, 1, 'audio')
+      const [item] = f.manifest.items
+      item.claim = { audio_source_id: 'synthetic-recording' }
+      item.frontmatter = {
+        ...item.claim,
+        source_adapter: 'audio',
+        source_path: 'original.mp3',
+        source_revision: item.source_revision,
+      }
+      await f.publish()
+      if (existing) assert.equal((await runIngestBatch(f.opts, f.worker)).ingested, 1)
+
+      const transcript = '[00:00:00-00:00:01] Synthetic source update.\n'
+      const source = `# Redacted title\n\n${transcript}`
+      f.manifest.version = 2
+      item.source_revision = sha(transcript)
+      item.source_sha256 = sha(source)
+      item.frontmatter.source_revision = item.source_revision
+      item.frontmatter.source_path = 'redacted.mp3'
+      f.manifest.errors = [{ source_key: item.source_key, error: 'audio_metadata_review' }]
+      await writeFile(path.join(f.opts.sourceRoot, 'audio', item.source_path), source)
+      await f.publish()
+
+      const result = await runIngestBatch(f.opts, f.worker)
+      assert.equal(result.ingested, 1)
+      const [{ state }] = (await f.state(result)).sources
+      assert.equal(state, existing ? 'outdated' : 'new')
+    })
+  }
+})
+
 test('chat and private report share a durable brief with code-owned publication evidence', async (t) => {
   const f = await fixture(t, 1)
   const malicious = {

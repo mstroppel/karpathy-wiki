@@ -398,11 +398,8 @@ class StartupTests(unittest.TestCase):
     def current_job(self, store):
         anonymizer = publisher.TargetedAnonymizer.from_file(self.settings.redactions)
         inventory = publisher.audio_inventory(self.settings.incoming, DEFAULT_LIMITS)
-        identity = publisher.requested_options_identity(
-            publisher.speech_options(), self.settings.speech_root
-        )
         return store.job_by_idempotency_key(
-            publisher.cycle_idempotency_key(anonymizer.fingerprint, inventory, identity)
+            publisher.cycle_idempotency_key(anonymizer.fingerprint, inventory)
         )
 
     def exercise_pipeline(self, backend, worker_status, **kwargs):
@@ -730,10 +727,7 @@ class StartupTests(unittest.TestCase):
 
     def test_restart_restores_only_current_unresolved_failures_before_sync(self):
         anonymizer = publisher.TargetedAnonymizer.from_file(self.settings.redactions)
-        identity = publisher.requested_options_identity(
-            publisher.speech_options(), self.settings.speech_root
-        )
-        key = publisher.cycle_idempotency_key(anonymizer.fingerprint, {}, identity)
+        key = publisher.cycle_idempotency_key(anonymizer.fingerprint, {})
         assert self.settings.state_path is not None
         for state in ("dead", "pending", "leased", "succeeded", "superseded", "historical"):
             with self.subTest(state=state):
@@ -757,10 +751,8 @@ class StartupTests(unittest.TestCase):
                     elif state == "leased":
                         store.claim(job.id, "retry", now=int(publisher.time.time()) + 61)
                     elif state == "historical":
-                        # Same local inputs, but failure belongs to an old speech identity.
-                        (self.settings.speech_root / "worker-identity.json").write_text(
-                            json.dumps({"identity": "b" * 64})
-                        )
+                        # The failed inventory no longer matches the snapshot.
+                        (self.settings.incoming / "new.mp3").write_bytes(b"new recording")
                 store.close()
 
                 def sync(*args, state=state, **kwargs):

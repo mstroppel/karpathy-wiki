@@ -4,6 +4,7 @@ import path from 'node:path'
 import test from 'node:test'
 
 import {
+  AUDIO_MANIFEST_VERSION,
   MANIFEST_VERSION,
   REVISION_RE,
   RESULT_NAMES,
@@ -30,18 +31,25 @@ const MANIFEST_CONTRACT = JSON.parse(
 // scanner consumes provider manifests instead of re-deriving provider rules.
 const PYTHON_ONLY_TOPICS = new Set(['intervals', 'id-ranges', 'revoked-lists'])
 
-const FIXTURE_DIRECTORIES = ['ingest-status/v1/fixtures', 'provider-manifest/v1/fixtures']
+const FIXTURE_DIRECTORIES = [
+  'ingest-status/v1/fixtures',
+  'provider-manifest/v1/fixtures',
+  'provider-manifest/v2/fixtures',
+]
 
 async function loadFixture(relative) {
   return JSON.parse(await readFile(path.join(ROOT, relative), 'utf8'))
 }
 
-test('contract versions and status values match the implementation', () => {
+test('contract versions and status values match the implementation', async () => {
   assert.equal(STATUS_CONTRACT.contract, 'karpathy-wiki-ingest-status')
   assert.equal(STATUS_CONTRACT.version, 1)
   assert.deepEqual([...RESULT_NAMES], STATUS_CONTRACT.statusValues)
   assert.equal(MANIFEST_CONTRACT.contract, 'karpathy-wiki-provider-manifest')
   assert.equal(MANIFEST_CONTRACT.version, MANIFEST_VERSION)
+  const audio = await loadFixture('provider-manifest/v2/contract.json')
+  assert.equal(audio.contract, MANIFEST_CONTRACT.contract)
+  assert.equal(audio.version, AUDIO_MANIFEST_VERSION)
 })
 
 test('every fixture topic is covered by a runtime', async () => {
@@ -82,10 +90,13 @@ test('frontmatter field cases', async () => {
 })
 
 test('provider manifest cases', async () => {
-  const { cases } = await loadFixture('provider-manifest/v1/fixtures/manifests.json')
+  const v1 = await loadFixture('provider-manifest/v1/fixtures/manifests.json')
+  const v2 = await loadFixture('provider-manifest/v2/fixtures/manifests.json')
+  const cases = [...v1.cases, ...v2.cases]
   for (const fixtureCase of cases) {
     if (fixtureCase.valid) {
       const parsed = parseManifest(fixtureCase.manifest.source, fixtureCase.manifest)
+      assert.equal(parsed.version, fixtureCase.manifest.version)
       assert.equal(parsed.source, fixtureCase.manifest.source)
       assert.equal(parsed.items.length, fixtureCase.manifest.items.length)
     } else {

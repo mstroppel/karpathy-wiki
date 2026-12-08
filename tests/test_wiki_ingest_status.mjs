@@ -110,16 +110,38 @@ test('tracks audio identity through unchanged frontmatter and revocation', async
     )
     let result = await scan()
     assert.equal(result.summary.current, 1)
+    assert.equal(result.adapters.audio.current[0].manifest_version, 1)
+    assert.equal(result.adapters.audio.current[0].source_sha256, undefined)
     assert.equal(result.summary.new, 0)
     assert.equal(result.summary.orphaned, 0)
+    const newOrigin = { ...audio.frontmatter, source_path: '[REDACTED]/meeting.mp3' }
+    const review = 'Audio-Titel oder Herkunft geändert; Wiki-Seite prüfen'
     await writeManifest(sourceRoot, 'audio', {
+      version: 2,
+      wiki_root: 'audio',
+      items: [{ ...audio, source_sha256: OTHER_REVISION, frontmatter: newOrigin }],
+      errors: [{ source_key: sourceKey, error: 'audio_metadata_review' }],
+    })
+    result = await scan()
+    assert.equal(result.summary.current, 1)
+    assert.equal(result.adapters.audio.current[0].manifest_version, 2)
+    assert.equal(result.adapters.audio.current[0].source_sha256, OTHER_REVISION)
+    assert.deepEqual(result.adapters.audio.current[0].claim, audio.claim)
+    assert.equal(result.summary.new, 0)
+    assert.equal(result.summary.outdated, 0)
+    assert.equal(result.adapters.audio.invalid[0].source_key, sourceKey)
+    assert.equal(result.adapters.audio.invalid[0].error, review)
+    assert.ok(!JSON.stringify(result).includes(audio.frontmatter.source_path))
+    await writeManifest(sourceRoot, 'audio', {
+      version: 2,
       wiki_root: 'audio',
       items: [
         {
           ...audio,
           source_revision: OTHER_REVISION,
+          source_sha256: REVISION,
           frontmatter: {
-            ...audio.frontmatter,
+            ...newOrigin,
             source_revision: OTHER_REVISION,
           },
         },

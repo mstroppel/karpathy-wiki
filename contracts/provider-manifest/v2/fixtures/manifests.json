@@ -1,0 +1,67 @@
+{
+  "topic": "provider-manifests",
+  "version": 2,
+  "cases": [
+    {
+      "name": "audio transcript revision with an independent file digest",
+      "valid": true,
+      "manifest": {
+        "contract": "karpathy-wiki-provider-manifest",
+        "version": 2,
+        "source": "audio",
+        "generated_at": 1760000000,
+        "wiki_root": "audio",
+        "items": [
+          {
+            "source_key": "sample",
+            "source_path": "generations/sample/recordings/sample.mp3.md",
+            "wiki_path": "audio/recording-sample/index.md",
+            "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "source_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "frontmatter": {
+              "source_adapter": "audio",
+              "audio_source_id": "sample",
+              "source_path": "sample.mp3",
+              "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "claim": { "audio_source_id": "sample" }
+          }
+        ]
+      }
+    },
+    {
+      "name": "audio v2 rejects a missing file digest",
+      "valid": false,
+      "manifest": {
+        "contract": "karpathy-wiki-provider-manifest",
+        "version": 2,
+        "source": "audio",
+        "generated_at": 1760000000,
+        "items": [
+          {
+            "source_key": "sample",
+            "source_path": "sample.md",
+            "wiki_path": "audio/sample.md",
+            "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "frontmatter": {
+              "source_path": "sample.mp3",
+              "source_revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            },
+            "claim": { "audio_source_id": "sample" }
+          }
+        ]
+      }
+    },
+    {
+      "name": "non-audio providers still use v1",
+      "valid": false,
+      "manifest": {
+        "contract": "karpathy-wiki-provider-manifest",
+        "version": 2,
+        "source": "webdav",
+        "generated_at": 1760000000,
+        "items": []
+      }
+    }
+  ]
+}

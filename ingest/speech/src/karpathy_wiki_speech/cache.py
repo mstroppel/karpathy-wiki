@@ -15,19 +15,26 @@ the wiki):
 
 The audio provider owns requests + recordings; the worker processes each
 request, writes the result atomically into the cache, and deletes the
-request. Identical work replays from the cache; a changed worker image
-supersedes older results for the same options.
+request. Identical requests can replay across worker updates; published
+recordings resolve the particular result they accepted.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 
-from karpathy_wiki_speech.types import Segment, TranscriptionResult
+from karpathy_wiki_speech.types import (
+    Segment,
+    TranscriptionOptions,
+    TranscriptionResult,
+    result_identity,
+)
 
 REQUESTS_DIRECTORY = "requests"
 CACHE_DIRECTORY = "cache"
@@ -110,30 +117,32 @@ def newest_index_entry(
     audio_sha256: str,
     options: Mapping[str, object],
 ) -> dict[str, object] | None:
-    """The newest cached result for ``options`` (a changed worker supersedes)."""
+    """The newest cache entry for the requested options."""
     key = options_key(options)
-    found: dict[str, object] | None = None
-    for entry in load_index(root, audio_sha256):
-        if entry.get("options_key") == key and isinstance(entry.get("identity"), str):
-            found = entry
-    return found
+    return next(
+        (
+            entry
+            for entry in reversed(load_index(root, audio_sha256))
+            if entry.get("options_key") == key
+        ),
+        None,
+    )
 
 
 def find_cached_result(
     root: Path,
     audio_sha256: str,
     options: Mapping[str, object],
-    worker_identity: str | None = None,
 ) -> Path | None:
     entry = newest_index_entry(root, audio_sha256, options)
-    worker_identity = worker_identity or current_worker_identity(root)
-    if not worker_identity or entry is None or entry.get("worker_identity") != worker_identity:
-        return None
-    identity = entry["identity"]
-    assert isinstance(identity, str)
-    if re.fullmatch(r"[a-f0-9]{64}", identity) is None:
-        return None
-    return cache_result_path(root, identity)
+    return index_result_path(root, entry) if entry is not None else None
+
+
+def index_result_path(root: Path, entry: Mapping[str, object]) -> Path | None:
+    identity = entry.get("identity")
+    if isinstance(identity, str) and re.fullmatch(r"[a-f0-9]{64}", identity):
+        return cache_result_path(root, identity)
+    return None
 
 
 def parse_result_payload(payload: object) -> TranscriptionResult | None:
@@ -177,33 +186,71 @@ def load_cached_result(
     root: Path,
     audio_sha256: str,
     options: Mapping[str, object],
-    worker_identity: str | None = None,
 ) -> TranscriptionResult | None:
-    """Load a complete result for this recording, options, and active worker.
+    """Load a complete result for this recording and requested options.
 
     The index is only a pointer: missing, unreadable, or malformed results
     are cache misses, so a queued request can repair them by transcribing.
     """
-    worker_identity = worker_identity or current_worker_identity(root)
-    path = find_cached_result(root, audio_sha256, options, worker_identity)
+    entry = newest_index_entry(root, audio_sha256, options)
+    return load_indexed_result(root, audio_sha256, entry) if entry is not None else None
+
+
+def load_indexed_result(
+    root: Path,
+    audio_sha256: str,
+    entry: Mapping[str, object],
+    *,
+    written_before_ns: int | None = None,
+) -> TranscriptionResult | None:
+    """Verify a cache pointer and its payload against the producing identity."""
+    path = index_result_path(root, entry)
     if path is None:
         return None
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        with path.open(encoding="utf-8") as stream:
+            if (
+                written_before_ns is not None
+                and os.fstat(stream.fileno()).st_mtime_ns >= written_before_ns
+            ):
+                return None
+            payload = json.load(stream)
     except (OSError, ValueError):
         return None
     if not isinstance(payload, dict):
         return None
-    rendered = payload.get("options")
+    options = payload.get("options")
+    worker_identity = entry.get("worker_identity")
     if (
         payload.get("identity") != path.stem
         or payload.get("audio_sha256") != audio_sha256
+        or not isinstance(worker_identity, str)
+        or not worker_identity
         or payload.get("worker_identity") != worker_identity
-        or not isinstance(rendered, dict)
-        or any(key not in rendered or rendered[key] != value for key, value in options.items())
+        or payload.get("backend") != entry.get("backend")
+        or payload.get("model") != entry.get("model")
+        or not isinstance(options, dict)
+        or set(options) != {"language", "diarize", "model", "compute_type", "device"}
+        or type(options["diarize"]) is not bool
+        or any(
+            value is not None and not isinstance(value, str)
+            for name, value in options.items()
+            if name != "diarize"
+        )
+        or entry.get("options_key")
+        != options_key({"language": options["language"], "diarize": options["diarize"]})
     ):
         return None
-    return parse_result_payload(payload)
+    result = parse_result_payload(payload)
+    if result is None:
+        return None
+    requested = TranscriptionOptions(**options)
+    if path.stem not in (
+        result_identity(audio_sha256, requested, result, worker_identity=worker_identity),
+        result_identity(audio_sha256, requested, result),
+    ):
+        return None
+    return replace(result, cache_identity=path.stem)
 
 
 def current_worker_identity(root: Path) -> str | None:

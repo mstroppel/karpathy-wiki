@@ -104,6 +104,7 @@ class TranscriptionResult:
     backend: str
     model: str
     options: dict[str, object] = field(default_factory=dict)
+    cache_identity: str | None = None
 
 
 @dataclass(frozen=True)
@@ -182,12 +183,13 @@ def result_identity(
     audio_sha256: str,
     options: TranscriptionOptions,
     result: TranscriptionResult,
+    *,
+    worker_identity: str | None = None,
 ) -> str:
     """Cache identity of a speech result: audio hash plus full processing key.
 
-    The backend and model versions come from the result itself, so a worker
-    image upgrade automatically changes the identity of every result it
-    produces from then on.
+    New results also bind the producing worker, so another worker cannot
+    overwrite their provenance even when it produces identical content.
     """
     payload = {
         "format_version": SPEECH_FORMAT_VERSION,
@@ -204,5 +206,7 @@ def result_identity(
         "segments": [segment.to_dict() for segment in result.segments],
         "result_language": result.language,
     }
+    if worker_identity is not None:
+        payload["worker_identity"] = worker_identity
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()

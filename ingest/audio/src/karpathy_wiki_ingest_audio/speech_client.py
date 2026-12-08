@@ -20,6 +20,9 @@ from pathlib import Path
 from karpathy_wiki_speech.cache import (
     failure_path,
     load_cached_result,
+    load_index,
+    load_indexed_result,
+    options_key,
     recording_path,
     request_id,
     request_path,
@@ -59,9 +62,7 @@ def requested_options(options: TranscriptionOptions) -> dict[str, object]:
 
 
 def result_identity(options: TranscriptionOptions) -> str:
-    from karpathy_wiki_speech.cache import options_key as key_of
-
-    return key_of(requested_options(options))
+    return options_key(requested_options(options))
 
 
 def load_result(
@@ -72,6 +73,55 @@ def load_result(
     """Latest structured result for the requested options, if complete."""
 
     return load_cached_result(speech_root, audio_sha256, requested_options(options))
+
+
+def load_published_result(
+    speech_root: Path,
+    audio_sha256: str,
+    *,
+    reference: str | None,
+    published_options: dict[str, object],
+    published_speech_identity: object,
+    published_at: object,
+    document_written_at_ns: int,
+) -> TranscriptionResult:
+    """Resolve the accepted result without consulting the active worker."""
+    entries = load_index(speech_root, audio_sha256)
+    if reference is not None:
+        matches = [entry for entry in entries if entry.get("identity") == reference]
+    else:
+        # Existing publications recorded a generation-wide worker/options
+        # identity rather than a per-recording pointer.
+        options = {
+            "language": published_options.get("language"),
+            "diarize": published_options.get("diarize"),
+        }
+        matches = [
+            entry
+            for entry in entries
+            if entry.get("options_key") == options_key(options)
+            and options_key({**options, "worker": entry.get("worker_identity")})
+            == published_speech_identity
+            and isinstance(recorded := entry.get("recorded"), int)
+            and isinstance(published_at, int)
+            and recorded <= published_at
+        ]
+    if len(matches) == 1:
+        result = load_indexed_result(
+            speech_root,
+            audio_sha256,
+            matches[0],
+            # The cache record must predate the actual source file. The
+            # generation and index timestamps alone only specify seconds.
+            written_before_ns=document_written_at_ns if reference is None else None,
+        )
+        if result is not None:
+            return result
+    raise PublishedSpeechUnavailable("the accepted speech result is missing or ambiguous")
+
+
+class PublishedSpeechUnavailable(RuntimeError):
+    """An unchanged recording cannot be rerendered from its accepted result."""
 
 
 def load_failure(

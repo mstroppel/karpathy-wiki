@@ -492,6 +492,17 @@ class StateStore:
         jobs = [self._job(row) for row in rows]
         return [job for job in jobs if job is not None]
 
+    def unresolved_ingest_jobs(self, provider: str) -> list[Job]:
+        """Return a provider's unfinished or exhausted ingest jobs, newest first."""
+        rows = self._connection.execute(
+            "SELECT * FROM jobs WHERE job_type = 'ingest'"
+            " AND json_extract(payload, '$.provider') = ? AND state IN (?, ?, ?)"
+            " ORDER BY updated_at DESC, id",
+            (provider, JOB_PENDING, JOB_LEASED, JOB_DEAD),
+        ).fetchall()
+        jobs = [self._job(row) for row in rows]
+        return [job for job in jobs if job is not None]
+
     def supersede(self, job_id: str, *, now: int | None = None, lease_id: str | None = None) -> Job:
         """Terminal transition for a pending job whose input no longer exists.
 

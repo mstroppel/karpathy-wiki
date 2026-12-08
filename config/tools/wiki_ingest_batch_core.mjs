@@ -3,6 +3,8 @@ import { lstat, realpath, rm } from 'node:fs/promises'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import {
+  AUDIO_MANIFEST_VERSION,
+  AUDIO_METADATA_REVIEW,
   parseFrontmatterFields,
   parseManifest,
   scanIngestStatus,
@@ -60,6 +62,12 @@ async function sourceBytes(source, { sourceRoot, wikiRoot }) {
   if (!item) throw new IngestFault('source_removed_or_revoked')
   if (
     item.source_revision !== source.source_revision ||
+    (source.adapter === 'audio' &&
+      (manifest.version !== source.manifest_version ||
+        !isDeepStrictEqual(item.claim, source.claim) ||
+        (item.source_sha256 ?? item.source_revision) !==
+          (source.source_sha256 ?? source.source_revision) ||
+        path.join(sourceRoot, source.adapter, item.source_path) !== source.source_path)) ||
     path.join(wikiRoot, 'sources', item.wiki_path) !== source.wiki_path ||
     !isDeepStrictEqual(item.frontmatter, source.frontmatter)
   )
@@ -77,7 +85,8 @@ async function sourceBytes(source, { sourceRoot, wikiRoot }) {
       )
     )
       throw new IngestFault('paperless_metadata_mismatch')
-  } else if (hash !== source.source_revision) throw new IngestFault('source_revision_mismatch')
+  } else if (manifest.version !== AUDIO_MANIFEST_VERSION && hash !== source.source_revision)
+    throw new IngestFault('source_revision_mismatch')
   return bytes
 }
 
@@ -420,7 +429,9 @@ export async function runIngestBatch(input, worker) {
             throw new IngestFault('source_removed_or_conflicted')
           if (
             fresh.adapters[source.adapter].invalid.some(
-              (item) => item.path === source.wiki_path || item.source_key === source.source_key,
+              (item) =>
+                (source.adapter !== 'audio' || item.code !== AUDIO_METADATA_REVIEW) &&
+                (item.path === source.wiki_path || item.source_key === source.source_key),
             )
           )
             throw new IngestFault('invalid_source_metadata')

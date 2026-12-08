@@ -729,7 +729,7 @@ class WorkerHandoffTests(Harness):
         self.assertEqual(result.backend, "mistral")
         self.assertEqual(result.model, "voxtral-mini-2602")
 
-    def test_switching_models_reprocesses_and_never_mixes_cache_results(self):
+    def test_switching_models_replays_a_completed_request_without_a_second_upload(self):
         self.request()
         self.assertEqual(self.run_worker(), (1, 0))
         first = speech_client.load_result(self.speech_root, self.digest, self.options)
@@ -737,14 +737,6 @@ class WorkerHandoffTests(Harness):
         pipeline = TranscriptionOptions(model="voxtral-mini-other")
         tag = speech_worker.worker_identity(self.backend, pipeline)
         self.assertNotEqual(tag, self.worker_tag)
-        self.transport.script = [
-            answered(
-                transcript(
-                    text="Anderes Modell.",
-                    segments=[{"text": "Anderes", "start": 0.0, "end": 1.0}],
-                )
-            )
-        ]
         self.force_request()
         self.assertEqual(
             speech_worker.run_cycle(
@@ -752,14 +744,14 @@ class WorkerHandoffTests(Harness):
             ),
             (1, 0),
         )
-        self.assertEqual(len(self.transport.calls), 2)
-        second = speech_client.load_result(self.speech_root, self.digest, self.options)
-        self.assertIsNotNone(second)
-        assert second is not None and first is not None
-        self.assertNotEqual(first.segments, second.segments)
+        self.assertEqual(len(self.transport.calls), 1)
+        self.assertEqual(
+            speech_client.load_result(self.speech_root, self.digest, self.options), first
+        )
+        assert first is not None
         self.assertEqual(first.model, "voxtral-mini-2602")
 
-    def test_switching_backends_invalidates_the_cached_result(self):
+    def test_switching_backends_retains_the_original_processing_provenance(self):
         self.request()
         self.assertEqual(self.run_worker(), (1, 0))
         local_tag = speech_worker.worker_identity(FakeBackend(), TranscriptionOptions())
@@ -767,7 +759,9 @@ class WorkerHandoffTests(Harness):
         speech_worker.atomic_json(
             self.speech_root / "worker-identity.json", {"identity": local_tag}
         )
-        self.assertIsNone(speech_client.load_result(self.speech_root, self.digest, self.options))
+        result = speech_client.load_result(self.speech_root, self.digest, self.options)
+        assert result is not None
+        self.assertEqual(result.backend, "mistral")
 
     def test_worker_failures_are_content_free(self):
         self.answer_with(answered({"detail": "unauthorized"}, status=401))

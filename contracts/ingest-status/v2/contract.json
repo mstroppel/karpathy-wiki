@@ -1,0 +1,18 @@
+{
+  "contract": "karpathy-wiki-ingest-status",
+  "version": 2,
+  "extends": "../v1/contract.json",
+  "description": "The response keeps the version 1 status values and structure. Audio entries include their manifest version and claim; these identify the rules that apply. Other adapters keep version 1 behavior.",
+  "revisions": {
+    "description": "Audio manifest version 2 compares the redacted rendered transcript (text, visible timestamps, and speaker labels). The separate source_sha256 verifies the complete file. Audio manifest version 1 continues to use the full-file revision.",
+    "pattern": "^[0-9a-f]{64}$"
+  },
+  "statusResult": {
+    "audioPendingFields": {
+      "manifest_version": "the version of the selected audio manifest (1 or 2)",
+      "claim": "the selected manifest item's identity fields",
+      "source_sha256": "present for an audio version 2 manifest item and pinned with the selection"
+    },
+    "audioReviewNotice": "A status diagnostic with code audio_metadata_review calls for manual review of changed title or origin. It does not prevent an otherwise eligible new or outdated import."
+  }
+}

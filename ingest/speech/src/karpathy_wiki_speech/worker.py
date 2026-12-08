@@ -266,7 +266,6 @@ def process_request(
         root,
         audio_sha256,
         {"language": requested.language, "diarize": requested.diarize},
-        worker_tag,
     )
     if cached is not None:
         LOG.info(
@@ -339,7 +338,7 @@ def write_result(
     from karpathy_wiki_speech.types import result_identity
 
     cache_dir(root).mkdir(parents=True, exist_ok=True)
-    identity = result_identity(audio_sha256, requested, result)
+    identity = result_identity(audio_sha256, requested, result, worker_identity=worker_tag)
     destination = cache_result_path(root, identity)
     document = {
         "identity": identity,
