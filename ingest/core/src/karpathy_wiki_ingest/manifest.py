@@ -20,6 +20,7 @@ from .shared import atomic_write
 
 MANIFEST_CONTRACT = "karpathy-wiki-provider-manifest"
 MANIFEST_VERSION = 1
+AUDIO_MANIFEST_VERSION = 2
 MANIFEST_FILENAME = "manifest.json"
 
 _SOURCE_RE = re.compile(r"[a-z0-9_-]+")
@@ -83,13 +84,14 @@ def validate_manifest(value: Any, expected_source: str | None = None) -> dict[st
     version = value.get("version")
     if not isinstance(version, int) or isinstance(version, bool) or version < 1:
         raise ManifestError("manifest version is invalid")
-    if version != MANIFEST_VERSION:
-        raise ManifestError(f"unsupported manifest version: {version}")
     source = value.get("source")
     if not isinstance(source, str) or not _SOURCE_RE.fullmatch(source):
         raise ManifestError("manifest source is invalid")
     if expected_source is not None and source != expected_source:
         raise ManifestError(f"manifest source {source!r} does not match {expected_source!r}")
+    split_audio_revision = source == "audio" and version == AUDIO_MANIFEST_VERSION
+    if version != MANIFEST_VERSION and not split_audio_revision:
+        raise ManifestError(f"unsupported manifest version: {version}")
     generated_at = value.get("generated_at")
     if not isinstance(generated_at, int) or isinstance(generated_at, bool) or generated_at <= 0:
         raise ManifestError("manifest generated_at is invalid")
@@ -116,8 +118,8 @@ def validate_manifest(value: Any, expected_source: str | None = None) -> dict[st
         revision = item.get("source_revision")
         if not isinstance(revision, str) or not REVISION_RE.fullmatch(revision):
             raise ManifestError(f"{source_key}: source_revision is invalid")
-        if "source_sha256" in item:
-            digest = item["source_sha256"]
+        if split_audio_revision or "source_sha256" in item:
+            digest = item.get("source_sha256")
             if not isinstance(digest, str) or not REVISION_RE.fullmatch(digest):
                 raise ManifestError(f"{source_key}: source_sha256 is invalid")
         frontmatter = item.get("frontmatter")
@@ -125,6 +127,8 @@ def validate_manifest(value: Any, expected_source: str | None = None) -> dict[st
             raise ManifestError(f"{source_key}: frontmatter must be an object")
         if frontmatter.get("source_revision") != revision:
             raise ManifestError(f"{source_key}: frontmatter revision differs")
+        if split_audio_revision:
+            check_relative_path(frontmatter.get("source_path"), "audio origin")
         claim = check_claim(item.get("claim"), f"{source_key}: claim")
         claim_identifier = _claim_key(claim)
         if claim_identifier in seen_claims:
@@ -173,10 +177,12 @@ def build_manifest(
     errors: list[dict[str, Any]] | None = None,
     generated_at: int | None = None,
     wiki_root: str = ".",
+    *,
+    version: int = MANIFEST_VERSION,
 ) -> dict[str, Any]:
     manifest = {
         "contract": MANIFEST_CONTRACT,
-        "version": MANIFEST_VERSION,
+        "version": version,
         "source": source,
         "generated_at": int(time.time() if generated_at is None else generated_at),
         "wiki_root": wiki_root,

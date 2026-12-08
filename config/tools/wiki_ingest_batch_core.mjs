@@ -3,6 +3,7 @@ import { lstat, realpath, rm } from 'node:fs/promises'
 import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import {
+  AUDIO_MANIFEST_VERSION,
   AUDIO_METADATA_REVIEW,
   parseFrontmatterFields,
   parseManifest,
@@ -62,8 +63,10 @@ async function sourceBytes(source, { sourceRoot, wikiRoot }) {
   if (
     item.source_revision !== source.source_revision ||
     (source.adapter === 'audio' &&
-      ((item.source_sha256 ?? item.source_revision) !==
-        (source.source_sha256 ?? source.source_revision) ||
+      (manifest.version !== source.manifest_version ||
+        !isDeepStrictEqual(item.claim, source.claim) ||
+        (item.source_sha256 ?? item.source_revision) !==
+          (source.source_sha256 ?? source.source_revision) ||
         path.join(sourceRoot, source.adapter, item.source_path) !== source.source_path)) ||
     path.join(wikiRoot, 'sources', item.wiki_path) !== source.wiki_path ||
     !isDeepStrictEqual(item.frontmatter, source.frontmatter)
@@ -82,7 +85,7 @@ async function sourceBytes(source, { sourceRoot, wikiRoot }) {
       )
     )
       throw new IngestFault('paperless_metadata_mismatch')
-  } else if (!(source.adapter === 'audio' && item.source_sha256) && hash !== source.source_revision)
+  } else if (manifest.version !== AUDIO_MANIFEST_VERSION && hash !== source.source_revision)
     throw new IngestFault('source_revision_mismatch')
   return bytes
 }

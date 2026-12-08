@@ -181,7 +181,12 @@ async function fixture(t, count = 3, adapter = 'webdav') {
 }
 
 test('audio batch validates whole files with both manifest digest formats', async (t) => {
-  for (const mode of ['original full hash', 'separate digest', 'changed metadata during import']) {
+  for (const mode of [
+    'original full hash',
+    'separate digest',
+    'changed metadata during import',
+    'changed claim during import',
+  ]) {
     await t.test(mode, async (t) => {
       const f = await fixture(t, 1, 'audio')
       const [item] = f.manifest.items
@@ -192,6 +197,7 @@ test('audio batch validates whole files with both manifest digest formats', asyn
       if (mode === 'original full hash') {
         item.source_revision = sha(source)
       } else {
+        f.manifest.version = 2
         item.source_revision = sha(transcript)
         item.source_sha256 = sha(source)
       }
@@ -200,12 +206,18 @@ test('audio batch validates whole files with both manifest digest formats', asyn
       const result = await runIngestBatch(f.opts, async (batch) => {
         if (mode === 'changed metadata during import') {
           await writeFile(sourcePath, source.replace('Published title', 'Changed title'))
+        } else if (mode === 'changed claim during import') {
+          item.claim = { audio_source_id: 'changed-recording' }
+          await f.publish()
         }
         return f.worker(batch)
       })
-      if (mode === 'changed metadata during import') {
+      if (mode === 'changed metadata during import' || mode === 'changed claim during import') {
         assert.equal(result.ingested, 0)
-        assert.equal((await f.state(result)).sources[0].blocker, 'source_digest_mismatch')
+        assert.equal(
+          (await f.state(result)).sources[0].blocker,
+          mode === 'changed claim during import' ? 'source_changed' : 'source_digest_mismatch',
+        )
       } else {
         assert.equal(result.ingested, 1)
       }
@@ -230,6 +242,7 @@ test('audio metadata review leaves new and previously outdated sources importabl
 
       const transcript = '[00:00:00-00:00:01] Synthetic source update.\n'
       const source = `# Redacted title\n\n${transcript}`
+      f.manifest.version = 2
       item.source_revision = sha(transcript)
       item.source_sha256 = sha(source)
       item.frontmatter.source_revision = item.source_revision

@@ -687,6 +687,7 @@ class CycleHarness(unittest.TestCase):
         from karpathy_wiki_speech import cache
 
         manifest = self.manifest()
+        manifest["version"] = 1
         for item in manifest["items"]:
             revision = item.pop("source_sha256")
             item["source_revision"] = item["frontmatter"]["source_revision"] = revision
@@ -878,6 +879,7 @@ class PublicationTests(CycleHarness):
 
         manifest = self.manifest()
         self.assertEqual(manifest["source"], "audio")
+        self.assertEqual(manifest["version"], 2)
         self.assertEqual(manifest["wiki_root"], "audio")
         self.assertEqual(len(manifest["items"]), 1)
         item = manifest["items"][0]

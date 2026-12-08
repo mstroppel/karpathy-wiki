@@ -1,0 +1,21 @@
+{
+  "contract": "karpathy-wiki-provider-manifest",
+  "version": 2,
+  "extends": "../v1/contract.json",
+  "file": "manifest.json",
+  "description": "Version 2 applies to the audio provider. Version 1 remains readable for audio and is still used by all other providers. Fields and validation from version 1 apply unless specified here.",
+  "fields": {
+    "source": "the literal string audio",
+    "errors": "content-free reports, including audio_metadata_review for a redacted title or origin change. This advisory notice does not block an independently new or outdated import."
+  },
+  "itemFields": {
+    "source_revision": "a 64-character lowercase hexadecimal revision for the redacted rendered transcript (text, visible timestamps, and speaker labels). If the transcript is unchanged, retain its existing revision, including a revision originally computed from the full file.",
+    "source_sha256": "required lowercase SHA-256 of the complete sanitized file bytes, independent of source_revision; verify it at selection and again before publication",
+    "frontmatter": "the exact frontmatter required on a newly published wiki page, including source_revision and a normalized relative source_path. During status scanning, an otherwise matching page at its claimed wiki path may carry an older revision or a different normalized relative source_path. A changed origin on a current transcript calls for manual review.",
+    "claim": "identity fields from version 1. Pin the selected claim and verify it again with the file digest, paths, and frontmatter during an import."
+  },
+  "compatibility": {
+    "scannerSupport": "The reader supports version 1 for every provider and version 2 for audio. Unknown versions and version 2 for other providers are invalid.",
+    "deprecation": "Breaking changes require a new version introduced with reader support; keep the prior version readable for at least one release cycle."
+  }
+}

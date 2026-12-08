@@ -43,6 +43,7 @@ from typing import Any
 
 from karpathy_wiki_ingest.contract import REVISION_RE, parse_frontmatter_fields
 from karpathy_wiki_ingest.manifest import (
+    AUDIO_MANIFEST_VERSION,
     MANIFEST_FILENAME,
     ManifestItem,
     build_manifest,
@@ -721,6 +722,7 @@ def publish_generation(
                 revoked=revocations(items, previous),
                 errors=reviews,
                 wiki_root=WIKI_ROOT,
+                version=AUDIO_MANIFEST_VERSION,
             ),
         )
     except BaseException:

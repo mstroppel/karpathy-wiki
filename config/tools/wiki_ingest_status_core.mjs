@@ -24,6 +24,7 @@ export const REVISION_RE = /^[0-9a-f]{64}$/
 // Contract: contracts/provider-manifest/v1/contract.json
 const MANIFEST_CONTRACT = 'karpathy-wiki-provider-manifest'
 export const MANIFEST_VERSION = 1
+export const AUDIO_MANIFEST_VERSION = 2
 export const MANIFEST_FILENAME = 'manifest.json'
 export const AUDIO_METADATA_REVIEW = 'audio_metadata_review'
 export const STATUS_OUTPUT_BUDGET_BYTES = 12 * 1024
@@ -177,12 +178,13 @@ export function parseManifest(sourceName, value) {
     throw new Error('Manifest ist kein Objekt')
   if (value.contract !== MANIFEST_CONTRACT)
     throw new Error('Manifest gehört nicht zum Provider-Manifest-Vertrag')
-  if (value.version !== MANIFEST_VERSION)
-    throw new Error(`nicht unterstützte Manifest-Version: ${JSON.stringify(value.version ?? null)}`)
   if (typeof value.source !== 'string' || !/^[a-z0-9_-]+$/.test(value.source))
     throw new Error('source ist ungültig')
   if (value.source !== sourceName)
     throw new Error('source stimmt nicht mit dem Quellverzeichnis überein')
+  const splitAudioRevision = sourceName === 'audio' && value.version === AUDIO_MANIFEST_VERSION
+  if (value.version !== MANIFEST_VERSION && !splitAudioRevision)
+    throw new Error(`nicht unterstützte Manifest-Version: ${JSON.stringify(value.version ?? null)}`)
   if (!Number.isInteger(value.generated_at) || value.generated_at <= 0)
     throw new Error('generated_at ist ungültig')
   if (!Array.isArray(value.items)) throw new Error('items ist keine Liste')
@@ -203,7 +205,7 @@ export function parseManifest(sourceName, value) {
     if (typeof item.source_revision !== 'string' || !REVISION_RE.test(item.source_revision))
       throw new Error(`${source_key}: source_revision ist ungültig`)
     if (
-      Object.hasOwn(item, 'source_sha256') &&
+      (splitAudioRevision || Object.hasOwn(item, 'source_sha256')) &&
       (typeof item.source_sha256 !== 'string' || !REVISION_RE.test(item.source_sha256))
     )
       throw new Error(`${source_key}: source_sha256 ist ungültig`)
@@ -213,7 +215,7 @@ export function parseManifest(sourceName, value) {
     validateJsonValue(frontmatter)
     if (frontmatter.source_revision !== item.source_revision)
       throw new Error(`${source_key}: Frontmatter-Revision weicht ab`)
-    if (sourceName === 'audio' && item.source_sha256 && Object.hasOwn(frontmatter, 'source_path'))
+    if (splitAudioRevision)
       checkRelativePath(frontmatter.source_path, `${source_key}: Audio-Herkunft`)
     const claim = checkClaim(item.claim, source_key)
     const identifier = claimKey(claim)
@@ -269,6 +271,7 @@ export function parseManifest(sourceName, value) {
 
   return {
     source: value.source,
+    version: value.version,
     generated_at: value.generated_at,
     wiki_root,
     items,
@@ -458,7 +461,7 @@ export async function scanIngestStatus({ sourceRoot, wikiSourceRoot, includeCurr
       })
       continue
     }
-    const splitAudioRevision = owner.manifest.source === 'audio' && item.source_sha256
+    const splitAudioRevision = owner.manifest.version === AUDIO_MANIFEST_VERSION
     const mismatch = Object.entries(item.frontmatter).find(([name, value]) => {
       if (name === 'source_revision' || String(fields[name]) === String(value)) return false
       if (!splitAudioRevision || name !== 'source_path') return true
@@ -504,7 +507,10 @@ export async function scanIngestStatus({ sourceRoot, wikiSourceRoot, includeCurr
         source_key: item.source_key,
         source_path,
         source_revision: item.source_revision,
-        ...(sourceName === 'audio' && item.source_sha256
+        ...(sourceName === 'audio'
+          ? { manifest_version: adapter.manifest.version, claim: item.claim }
+          : {}),
+        ...(adapter.manifest.version === AUDIO_MANIFEST_VERSION
           ? { source_sha256: item.source_sha256 }
           : {}),
         wiki_path,
@@ -554,9 +560,12 @@ export async function scanIngestStatus({ sourceRoot, wikiSourceRoot, includeCurr
     }
     for (const orphaned of adapter.state.orphaned) result.orphaned.push(orphaned)
     for (const error of adapter.manifest.errors) {
-      const metadataReview = sourceName === 'audio' && error.error === AUDIO_METADATA_REVIEW
+      const metadataReview =
+        adapter.manifest.version === AUDIO_MANIFEST_VERSION && error.error === AUDIO_METADATA_REVIEW
       result.invalid.push({
-        ...(sourceName === 'audio' && error.source_key ? { source_key: error.source_key } : {}),
+        ...(adapter.manifest.version === AUDIO_MANIFEST_VERSION && error.source_key
+          ? { source_key: error.source_key }
+          : {}),
         ...(metadataReview ? { code: AUDIO_METADATA_REVIEW } : {}),
         path: error.path ? path.join(adapter.sourceRoot, error.path) : adapter.sourceRoot,
         error: metadataReview

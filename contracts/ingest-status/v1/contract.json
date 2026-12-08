@@ -3,7 +3,7 @@
   "version": 1,
   "description": "Versioned ingest status contract shared by the Python ingest packages and the JavaScript status scanner. Bump the version on any breaking change; conformance fixtures in the same directory keep both runtimes in agreement.",
   "revisions": {
-    "description": "A source revision identifies the sanitized content used to determine whether wiki ingestion is up to date. It is a lowercase SHA-256 hex digest of 64 characters. For audio entries opting in to a separate source_sha256, the content being compared is the rendered transcript (text, visible timestamps and speaker labels); unchanged transcripts retain their existing revision. The separate digest identifies the complete sanitized file.",
+    "description": "A source revision identifies the exact sanitized content of a source. It is a lowercase SHA-256 hex digest of 64 characters.",
     "pattern": "^[0-9a-f]{64}$"
   },
   "statusValues": ["new", "outdated", "current", "conflict", "revoked", "orphaned", "invalid"],
@@ -53,9 +53,6 @@
   },
   "statusResult": {
     "description": "The wiki_ingest_status tool returns one object per source directory with exactly the statusValues keys, each holding an array. The comparison is driven entirely by the provider manifest (see contracts/provider-manifest/): manifest items without a claiming wiki page are new, pages with a stale revision are outdated, pages with the current revision are current. Pending entries (new, outdated, current) carry source_key, source_path, source_revision, wiki_path, and frontmatter; frontmatter.source_revision must equal source_revision. A wiki_path may be claimed by at most one pending entry across all sources.",
-    "pendingFields": ["source_key", "source_path", "source_revision", "wiki_path", "frontmatter"],
-    "optionalPendingFields": {
-      "source_sha256": "present for audio entries with a full-file digest; batch selection pins this digest with the wiki revision"
-    }
+    "pendingFields": ["source_key", "source_path", "source_revision", "wiki_path", "frontmatter"]
   }
 }

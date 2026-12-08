@@ -410,8 +410,9 @@ Update the audio provider, `audio-speech`, and wiki ingest together, keeping
 the active generation, manifest, and private cache. Existing manifests remain
 readable. On the next export, an unchanged rendered transcript keeps its
 published wiki revision, including when that revision was originally a full
-file hash. New exports separately publish `source_sha256` for full file
-verification. Text, visible timestamps, and speaker labels determine whether
+file hash. New exports use [audio manifest version 2](../contracts/provider-manifest/v2/contract.json)
+and separately publish `source_sha256` for full file verification.
+Text, visible timestamps, and speaker labels determine whether
 the transcript has changed. Changes only to the redacted title or origin
 produce a review notice in ingest status rather than an automatic re-import.
 
