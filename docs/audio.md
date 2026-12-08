@@ -224,9 +224,11 @@ do not count as successful initialization.
 
 Before advertising readiness, the provider checks durable failure status for the
 persisted local snapshot, redaction configuration and active speech identity.
-An unresolved operational failure for the current job stays unhealthy across
-restarts, including during synchronization. Historical and superseded jobs do not
-block readiness. Existing `quarantined:N` job errors lack a per-source cause:
+An unresolved operational failure stays unhealthy across restarts, including
+during synchronization. A publication fault remains blocking when inputs change
+and the replacement job only reaches quarantine. A later successful publication
+and durable completion clear the fault; older failures from before that recovery
+do not block readiness. Existing `quarantined:N` job errors lack a per-source cause:
 they remain visible but do not block readiness after current initialization and
 dependency checks pass, even when backoff is active or retries are exhausted.
 

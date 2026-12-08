@@ -12,14 +12,17 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
 from karpathy_wiki_ingest.manifest import validate_manifest
 from karpathy_wiki_ingest.shared import TargetedAnonymizer
-from karpathy_wiki_ingest.state import JOB_SUCCEEDED, StateStore
+from karpathy_wiki_ingest.state import JOB_SUCCEEDED, StateError, StateStore
 from karpathy_wiki_ingest_audio import Settings
 from karpathy_wiki_ingest_audio.identity import load_mapping, resolve_identity
 from karpathy_wiki_ingest_audio.publisher import (
@@ -1336,6 +1339,89 @@ class PublisherOptionsTests(unittest.TestCase):
 
 
 class DurableCycleTests(CycleHarness):
+    def test_returning_to_an_older_generation_does_not_skip_publication_recovery(self):
+        from karpathy_wiki_ingest_audio import publisher
+
+        write_recording(self.incoming, "original.mp3")
+        self.assertEqual(self.cycle(now=1000), (1, 0, False))
+        previous = self.active()
+        write_recording(self.incoming, "new.mp3")
+        with mock.patch.object(
+            publisher, "write_generation_metadata", side_effect=PermissionError
+        ) as write:
+            with self.assertRaises(PermissionError):
+                self.cycle(now=1100)
+            (self.incoming / "new.mp3").unlink()
+            with self.assertRaises(PermissionError):
+                self.cycle(now=1101)
+            with self.assertRaises(PermissionError):
+                self.cycle(now=1161)
+            self.assertEqual(write.call_count, 3)
+            self.assertEqual(self.active(), previous)
+
+        self.assertEqual(self.cycle(now=1281), (0, 0, False))
+        self.assertNotEqual(self.active(), previous)
+        self.assertFalse(
+            self.store.unresolved_ingest_failures(SOURCE_NAME, error_prefix="publication:")
+        )
+
+    def test_expired_mapping_retry_cannot_replace_competing_publishers_ids(self):
+        from karpathy_wiki_ingest_audio import identity, publisher
+
+        write_recording(self.incoming, "original.mp3")
+        with (
+            mock.patch.object(publisher, "save_mapping", side_effect=PermissionError),
+            self.assertRaises(PermissionError),
+        ):
+            self.cycle(now=1000)
+
+        waiting_to_replace = threading.Event()
+        release = threading.Event()
+        atomic_write = identity.atomic_write
+        now = 1060
+
+        def delayed_write(path, content, mode, *, fence):
+            @contextmanager
+            def pause_before_fence():
+                if not waiting_to_replace.is_set():
+                    waiting_to_replace.set()
+                    if not release.wait(10):
+                        raise TimeoutError("test did not release mapping writer")
+                with fence():
+                    yield
+
+            atomic_write(path, content, mode, fence=pause_before_fence)
+
+        def retry():
+            with closing(StateStore.open(self.root / "ingest.sqlite3")) as store:
+                return self.cycle(store=store)
+
+        with (
+            mock.patch.object(publisher.time, "time", side_effect=lambda: now),
+            mock.patch.object(identity, "atomic_write", side_effect=delayed_write),
+            ThreadPoolExecutor(max_workers=1) as tasks,
+        ):
+            stale = tasks.submit(retry)
+            try:
+                self.assertTrue(waiting_to_replace.wait(5))
+                write_recording(self.incoming, "new.mp3")
+                self.assertEqual(self.cycle(), (0, 1, False))
+                self.assertNotIn("new.mp3", load_mapping(self.mapping_dir))
+
+                now = 1360
+                self.assertEqual(self.cycle(), (1, 0, False))
+                current_ids = load_mapping(self.mapping_dir)
+                self.assertIn("new.mp3", current_ids)
+                active = self.active()
+            finally:
+                release.set()
+            with self.assertRaises(StateError):
+                stale.result(timeout=5)
+
+        self.assertEqual(load_mapping(self.mapping_dir), current_ids)
+        self.assertEqual(self.active(), active)
+        self.assertFalse(list(self.mapping_dir.glob(".sources.json.*")))
+
     def test_worker_change_during_publication_keeps_previous_generation(self):
         from karpathy_wiki_ingest_audio import publisher
 

@@ -37,7 +37,8 @@ import sqlite3
 import subprocess
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -51,6 +52,7 @@ from karpathy_wiki_ingest.manifest import (
 )
 from karpathy_wiki_ingest.shared import (
     TargetedAnonymizer,
+    WriteFence,
     atomic_write,
     interval_seconds,
     required_env,
@@ -97,6 +99,7 @@ STAGING_PREFIX = ".staging-"
 TRANSCRIPT_DIRECTORY = "recordings"
 
 RENDERER_VERSION = 3
+PUBLICATION_ERROR_PREFIX = "publication:"
 
 
 class SourceOperationalError(RuntimeError):
@@ -179,6 +182,8 @@ def build_sources(
     mapping: Path,
     inventory: dict[str, str],
     source_ids: dict[str, str],
+    *,
+    mapping_fence: WriteFence = nullcontext,
 ) -> list[SourceWork]:
     """Resolve identities for every discovered recording.
 
@@ -187,7 +192,7 @@ def build_sources(
     """
     work: list[SourceWork] = []
     for relative, audio_sha256 in sorted(inventory.items()):
-        source_id = resolve_identity(mapping, relative, source_ids)
+        source_id = resolve_identity(mapping, relative, source_ids, fence=mapping_fence)
         work.append(SourceWork(source_id=source_id, relative=relative, audio_sha256=audio_sha256))
     return work
 
@@ -295,6 +300,7 @@ def sanitize_into_generation(
     job_id: str | None = None,
     status: Liveness | None = None,
     phase_timeout: int = 600,
+    mapping_fence: WriteFence = nullcontext,
 ) -> tuple[list[ManifestItem], int, int]:
     """Render, redact, and validate every source into the fresh generation.
 
@@ -306,7 +312,7 @@ def sanitize_into_generation(
     failed = 0
     operational_failure = False
     changed = 0
-    for work in build_sources(mapping, inventory, source_ids):
+    for work in build_sources(mapping, inventory, source_ids, mapping_fence=mapping_fence):
         if status is not None:
             status.enter("source", phase_timeout)
         stage = "metadata_redaction"
@@ -545,6 +551,7 @@ def publish_generation(
     job_id: str | None = None,
     status: Liveness | None = None,
     phase_timeout: int = 600,
+    mapping_fence: WriteFence = nullcontext,
 ) -> tuple[int, int]:
     """Build a complete generation and publish it in one atomic step."""
     speech_identity = requested_options_identity(options, speech_root)
@@ -579,6 +586,7 @@ def publish_generation(
             job_id=job_id,
             status=status,
             phase_timeout=phase_timeout,
+            mapping_fence=mapping_fence,
         )
         if status is not None:
             status.enter("publication", phase_timeout)
@@ -727,10 +735,12 @@ def record_generation(
 
 
 def publish_with_heartbeat(
-    work: Callable[[Callable[[], None]], tuple[int, int]],
+    work: Callable[[Callable[[], None], WriteFence], tuple[int, int]],
     store: StateStore,
     lease_id: str,
     lease_seconds: int,
+    *,
+    clock: Callable[[], int],
     status: Liveness | None = None,
 ) -> tuple[int, int]:
     """Run the publication while continuously renewing the job's lease."""
@@ -745,7 +755,15 @@ def publish_with_heartbeat(
 
     def target() -> None:
         try:
-            outcome["result"] = work(guard)
+            with closing(store.connect()) as writer:
+
+                @contextmanager
+                def fence() -> Iterator[None]:
+                    with writer.lease_fence(lease_id, clock=clock):
+                        guard()
+                        yield
+
+                outcome["result"] = work(guard, fence)
         except BaseException as error:  # re-raised on the caller's thread
             outcome["error"] = error
         finally:
@@ -755,7 +773,7 @@ def publish_with_heartbeat(
     thread.start()
     while not finished.wait(max(lease_seconds // 3, 1)):
         try:
-            store.heartbeat(lease_id, lease_seconds=lease_seconds)
+            store.heartbeat(lease_id, lease_seconds=lease_seconds, clock=clock)
         except (sqlite3.Error, StateError, ValueError):
             renewed.clear()
             if status is not None:
@@ -784,6 +802,15 @@ def is_recording_quarantine(error: str | None) -> bool:
     return error is not None and re.fullmatch(r"quarantined:[1-9][0-9]*", error) is not None
 
 
+def is_publication_error(error: str | None) -> bool:
+    return error is not None and error.startswith(PUBLICATION_ERROR_PREFIX)
+
+
+def is_job_blocking(error: str | None) -> bool:
+    # Publication failures are evaluated separately against later provider success.
+    return not (is_recording_quarantine(error) or is_publication_error(error))
+
+
 def process_cycle(
     snapshot: Path,
     sanitized: Path,
@@ -809,7 +836,10 @@ def process_cycle(
     fingerprint plus speech identity, backoff on failure, lease fencing,
     and degraded stateless publication when the store is unavailable.
     """
-    moment = int(time.time() if now is None else now)
+
+    def clock() -> int:
+        return int(time.time()) if now is None else now
+
     if status is not None:
         status.enter("inventory", phase_timeout)
     inventory = audio_inventory(
@@ -840,17 +870,23 @@ def process_cycle(
     published: tuple[int, int] | None = None
     publication_started = False
     try:
-        store.expire_leases(now=moment)
+        store.expire_leases(now=clock())
         job, _ = store.enqueue(
             "ingest",
             {"provider": SOURCE_NAME, "upstream_files": len(inventory)},
             idempotency_key=key,
-            now=moment,
+            now=clock(),
         )
-        supersede_lost_inputs(store, job.id, now=moment)
-        if job.state == JOB_SUCCEEDED and published_matches(
+        succeeded_matches = job.state == JOB_SUCCEEDED and published_matches(
             sanitized, anonymizer, inventory, speech_identity
-        ):
+        )
+        unresolved = store.unresolved_ingest_failures(
+            SOURCE_NAME, error_prefix=PUBLICATION_ERROR_PREFIX
+        )
+        if unresolved and status is not None:
+            status.fail(current_cycle=False)
+        if not unresolved and succeeded_matches:
+            supersede_lost_inputs(store, job.id, now=clock())
             LOG.info(
                 "Upstream and speech results unchanged; keeping generation %s",
                 (job.result or {}).get("generation"),
@@ -867,88 +903,110 @@ def process_cycle(
                     job.attempts,
                 )
                 if status is not None:
-                    status.fail(blocking=not is_recording_quarantine(job.last_error))
+                    status.fail(blocking=bool(unresolved) or is_job_blocking(job.last_error))
                 return 0, 1, False
-            store.rearm(job.id, now=moment)
+            job = store.rearm(job.id, now=clock(), preserve_error=job.id in unresolved)
         lease = store.claim(
             job.id,
             holder=f"{socket.gethostname()}:{os.getpid()}",
             lease_seconds=lease_seconds,
-            now=moment,
+            now=now,
+            exclusive_provider=SOURCE_NAME,
         )
         if lease is None:
             LOG.info(
                 "Audio ingest job %s is not claimable yet; keeping the active generation", job.id
             )
             if status is not None:
-                status.fail(blocking=not is_recording_quarantine(job.last_error))
+                status.fail(blocking=bool(unresolved) or is_job_blocking(job.last_error))
             return 0, 1, False
-        already_published = published_matches(sanitized, anonymizer, inventory, speech_identity)
+        supersede_lost_inputs(store, job.id, now=clock())
+        unresolved = store.unresolved_ingest_failures(
+            SOURCE_NAME, error_prefix=PUBLICATION_ERROR_PREFIX
+        )
+        if unresolved and status is not None:
+            status.fail(current_cycle=False)
+        # A match for another job is not proof of recovery from a later fault.
+        already_published = not (unresolved - {job.id}) and published_matches(
+            sanitized, anonymizer, inventory, speech_identity
+        )
         if already_published:
             # A state-store error during completion must not trigger a second
             # publication of a generation already known to be active.
             published = (0, 0)
 
-        def run_publish(guard: Callable[[], None]) -> tuple[int, int]:
+        def run_publish(guard: Callable[[], None], mapping_fence: WriteFence) -> tuple[int, int]:
+            nonlocal published
+            # Another writer may have added identities since startup read the map.
+            current_ids = load_mapping(mapping)
+            source_ids.clear()
+            source_ids.update(current_ids)
             if already_published:
                 # Existing publication errors do not distinguish a failed
                 # mapping write from failed cleanup after the manifest swap.
-                if job.last_error and job.last_error.startswith("publication:"):
+                if job.id in unresolved:
                     generation = active_generation(sanitized)
                     assert generation is not None
                     guard()
                     prune_generations(sanitized / GENERATIONS_DIRECTORY, generation)
-                return 0, 0
-            return publish_generation(
-                snapshot,
-                sanitized,
-                quarantine,
-                mapping,
-                speech_root,
-                anonymizer,
-                options,
-                inventory,
-                source_ids,
-                limits,
-                speech_timeout,
-                commit_guard=guard,
-                job_id=job.id,
-                status=status,
-                phase_timeout=phase_timeout,
-            )
-
-        publication_started = True
-        try:
-            changed, failed = publish_with_heartbeat(
-                run_publish, store, lease.id, lease_seconds, status=status
-            )
+                changed, failed = 0, 0
+            else:
+                changed, failed = publish_generation(
+                    snapshot,
+                    sanitized,
+                    quarantine,
+                    mapping,
+                    speech_root,
+                    anonymizer,
+                    options,
+                    inventory,
+                    source_ids,
+                    limits,
+                    speech_timeout,
+                    commit_guard=guard,
+                    job_id=job.id,
+                    status=status,
+                    phase_timeout=phase_timeout,
+                    mapping_fence=mapping_fence,
+                )
             if failed and status is not None and status.cycle_blocked():
                 raise SourceOperationalError(failed)
             published = (changed, failed)
             if not failed:
                 # Keep the final mapping write part of durable completion,
                 # including when the generation didn't need to be rebuilt.
-                save_mapping(mapping, source_ids)
+                save_mapping(mapping, source_ids, fence=mapping_fence)
+            return changed, failed
+
+        publication_started = True
+        try:
+            changed, failed = publish_with_heartbeat(
+                run_publish, store, lease.id, lease_seconds, clock=clock, status=status
+            )
         except StateError:
             raise
         except Exception as error:
-            store.fail(lease.id, error=f"publication:{type(error).__name__}", now=moment)
+            store.fail(lease.id, error=f"{PUBLICATION_ERROR_PREFIX}{type(error).__name__}", now=now)
             raise
         if failed:
             # A retry that still can't publish has not verified recovery
             # from an earlier operational failure on these same inputs.
             last_error = job.last_error
-            if last_error is None or is_recording_quarantine(last_error):
+            if (
+                last_error is None
+                or is_recording_quarantine(last_error)
+                or (is_publication_error(last_error) and job.id not in unresolved)
+            ):
                 last_error = f"quarantined:{failed}"
-            elif status is not None:
+            if status is not None and (unresolved or not is_recording_quarantine(last_error)):
                 status.fail()
-            store.fail(lease.id, error=last_error, now=moment)
+            store.fail(lease.id, error=last_error, now=now)
             return changed, failed, False
         generation = active_generation(sanitized)
         assert generation is not None
-        record_generation(store, sanitized, generation, anonymizer.fingerprint, now=moment)
+        record_generation(store, sanitized, generation, anonymizer.fingerprint, now=clock())
         store.complete(
-            lease.id, result={"generation": generation.name, "changed": changed}, now=moment
+            lease.id, result={"generation": generation.name, "changed": changed}, now=now
         )
         return changed, failed, False
     except sqlite3.Error:
@@ -1000,7 +1058,10 @@ def restore_current_failure(
     limits: TranscriptionLimits,
     status: Liveness,
 ) -> None:
-    """Restore failures for current inputs, never historical or superseded jobs."""
+    """Restore unresolved provider-wide publication faults and current job failures."""
+    if store.unresolved_ingest_failures(SOURCE_NAME, error_prefix=PUBLICATION_ERROR_PREFIX):
+        status.fail(current_cycle=False)
+        return
     metrics = store.metrics()
     if not metrics["failed_jobs"] and not metrics["jobs"]["leased"]:
         # Fresh installs need not hash their backlog before becoming ready.
@@ -1021,7 +1082,7 @@ def restore_current_failure(
         job.state == JOB_DEAD
         or (job.state not in (JOB_SUCCEEDED, JOB_SUPERSEDED) and job.last_error is not None)
     ):
-        status.fail(blocking=not is_recording_quarantine(job.last_error), current_cycle=False)
+        status.fail(blocking=is_job_blocking(job.last_error), current_cycle=False)
 
 
 def run(once: bool) -> None:

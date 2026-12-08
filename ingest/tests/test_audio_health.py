@@ -570,6 +570,7 @@ class StartupTests(unittest.TestCase):
         save_mapping = publisher.save_mapping
         with (
             patch.object(publisher, "time", wraps=publisher.time) as clock,
+            patch("karpathy_wiki_ingest.state._now", side_effect=lambda: now),
             patch.object(
                 publisher, "publish_generation", wraps=publisher.publish_generation
             ) as publish,
@@ -616,7 +617,7 @@ class StartupTests(unittest.TestCase):
             persist.side_effect = save_mapping
             restart()
             self.assertEqual(persist.call_count, 3)
-            persist.assert_called_with(self.settings.mapping, source_ids)
+            self.assertEqual(persist.call_args.args, (self.settings.mapping, source_ids))
             self.assert_compose_health()
             self.assertIsNotNone(read_healthy(self.settings.health_path)["last_success_at"])
             publish.assert_called_once()
@@ -626,6 +627,49 @@ class StartupTests(unittest.TestCase):
             with closing(StateStore.open(self.state_path)) as store:
                 job = store.job(job.id)
                 self.assertEqual((job.state, job.attempts), ("succeeded", 3))
+
+    def test_inventory_quarantine_cannot_clear_a_durable_publication_fault(self):
+        source = self.settings.incoming / "valid.wav"
+        source.parent.mkdir()
+        source.write_bytes(b"synthetic recording")
+        status = Liveness(self.settings.speech_root / "worker-health.json")
+        self.addCleanup(status.close)
+        backend = SelectiveBackend()
+        with patch.object(publisher, "save_mapping", side_effect=PermissionError) as persist:
+            self.exercise_pipeline(backend, status)
+            self.assert_compose_health(audio=1)
+            with closing(StateStore.open(self.state_path)) as store:
+                original = self.current_job(store)
+                self.assertEqual(original.last_error, "publication:PermissionError")
+
+            source.write_bytes(b"synthetic rejection")
+            self.exercise_pipeline(backend, status)
+            self.assert_compose_health(audio=1)
+            persist.assert_called_once()
+            with closing(StateStore.open(self.state_path)) as store:
+                rejected = self.current_job(store)
+                self.assertEqual(rejected.last_error, "quarantined:1")
+                self.assertEqual(store.job(original.id).state, "superseded")
+
+            self.settings.health_path.unlink()
+            self.run_audio(synchronize=lambda *args, **kwargs: self.assert_compose_health(audio=1))
+            self.assert_compose_health(audio=1)
+            self.assertIsNone(read_live(self.settings.health_path)["last_success_at"])
+            persist.assert_called_once()
+
+        # Returning to the original inventory can finish the interrupted write.
+        source.write_bytes(b"synthetic recording")
+        self.exercise_pipeline(backend, status)
+        self.assert_compose_health()
+        self.assertIsNotNone(read_healthy(self.settings.health_path)["last_success_at"])
+
+        # A later recording rejection does not resurrect the resolved fault.
+        source.write_bytes(b"synthetic rejection")
+        self.settings.health_path.unlink()
+        self.exercise_pipeline(
+            backend, status, synchronize=lambda *args, **kwargs: self.assert_compose_health()
+        )
+        self.assert_compose_health()
 
     def test_unavailable_mapping_blocks_startup_before_sync(self):
         status = Liveness(self.settings.speech_root / "worker-health.json")
@@ -702,9 +746,12 @@ class StartupTests(unittest.TestCase):
                 if state == "succeeded":
                     store.complete(lease.id)
                 else:
-                    store.fail(
-                        lease.id, "publication:OSError", max_attempts=1 if state == "dead" else 5
+                    error = (
+                        "quarantined:1"
+                        if state in ("superseded", "historical")
+                        else "publication:OSError"
                     )
+                    store.fail(lease.id, error, max_attempts=1 if state == "dead" else 5)
                     if state == "superseded":
                         store.supersede(job.id)
                     elif state == "leased":

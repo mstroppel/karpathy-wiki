@@ -16,9 +16,10 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 
-from karpathy_wiki_ingest.shared import atomic_write
+from karpathy_wiki_ingest.shared import WriteFence, atomic_write
 
 MANIFEST_MAPPING_NAME = "sources.json"
 
@@ -38,11 +39,14 @@ def load_mapping(directory: Path) -> dict[str, str]:
     }
 
 
-def save_mapping(directory: Path, mapping: dict[str, str]) -> None:
+def save_mapping(
+    directory: Path, mapping: dict[str, str], *, fence: WriteFence = nullcontext
+) -> None:
     atomic_write(
         directory / MANIFEST_MAPPING_NAME,
         json.dumps(mapping, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
         mode=0o600,
+        fence=fence,
     )
 
 
@@ -50,6 +54,8 @@ def resolve_identity(
     directory: Path,
     relative: str,
     mapping: dict[str, str] | None = None,
+    *,
+    fence: WriteFence = nullcontext,
 ) -> str:
     """Return the persistent source ID for one WebDAV path (assign if new).
 
@@ -63,7 +69,7 @@ def resolve_identity(
         return source_id
     source_id = new_source_id()
     own[relative] = source_id
-    save_mapping(directory, own)
+    save_mapping(directory, own, fence=fence)
     return source_id
 
 
