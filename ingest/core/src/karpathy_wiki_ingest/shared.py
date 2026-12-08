@@ -8,6 +8,8 @@ import re
 import tempfile
 import time
 from collections import Counter
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -517,7 +519,13 @@ def canonical_phone(value: str) -> str:
     return digits
 
 
-def atomic_write(path: Path, content: str, mode: int | None = None) -> None:
+# This module is copied into the time-series image, which runs Python 3.11.
+WriteFence = Callable[[], AbstractContextManager[None]]
+
+
+def atomic_write(
+    path: Path, content: str, mode: int | None = None, *, fence: WriteFence = nullcontext
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
@@ -527,7 +535,8 @@ def atomic_write(path: Path, content: str, mode: int | None = None) -> None:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary_name, path)
+        with fence():
+            os.replace(temporary_name, path)
     except Exception:
         Path(temporary_name).unlink(missing_ok=True)
         raise

@@ -8,17 +8,21 @@ deterministically without codecs or model downloads.
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
 from karpathy_wiki_ingest.manifest import validate_manifest
 from karpathy_wiki_ingest.shared import TargetedAnonymizer
-from karpathy_wiki_ingest.state import JOB_SUCCEEDED, StateStore
+from karpathy_wiki_ingest.state import JOB_SUCCEEDED, StateError, StateStore
 from karpathy_wiki_ingest_audio import Settings
 from karpathy_wiki_ingest_audio.identity import load_mapping, resolve_identity
 from karpathy_wiki_ingest_audio.publisher import (
@@ -691,6 +695,8 @@ class DaemonSchedulingTests(CycleHarness):
         stop_event = mock.Mock()
         stop_event.is_set.return_value = False
         instant_worker = publisher.await_result
+        publish_with_heartbeat = publisher.publish_with_heartbeat
+        renewal = None
         monitored = []
 
         def monitor(path):
@@ -704,11 +710,23 @@ class DaemonSchedulingTests(CycleHarness):
             sync_times.append(clock)
             write_recording(incoming, "meeting.mp3")
 
+        def capture_lease(work, store, lease_id, lease_seconds, **kwargs):
+            nonlocal renewal
+            renewal = lease_id, lease_seconds
+            return publish_with_heartbeat(work, store, lease_id, lease_seconds, **kwargs)
+
         def slow_worker(*args, **kwargs):
             nonlocal clock
             # Exceed the old 10m grace and launcher's 600s wait without completing
-            # the backlog. A real phase heartbeat remains healthy, not a cycle success.
-            clock += 1801
+            # the backlog. Simulate the renewals that accompany elapsed wall time.
+            assert renewal is not None
+            lease_id, lease_seconds = renewal
+            finished_at = clock + 1801
+            with closing(StateStore.open(self.root / "ingest.sqlite3")) as writer:
+                for renew_at in range(clock + lease_seconds // 3, finished_at, lease_seconds // 3):
+                    clock = renew_at
+                    writer.heartbeat(lease_id, lease_seconds=lease_seconds, now=clock)
+            clock = finished_at
             monitored[0].write()
             payload = read_healthy(self.root / "health.json")
             self.assertEqual(payload["phase"], "speech_wait")
@@ -748,6 +766,7 @@ class DaemonSchedulingTests(CycleHarness):
             mock.patch.object(publisher, "probe"),
             mock.patch.object(publisher, "wait_for_worker"),
             mock.patch.object(publisher, "Liveness", side_effect=monitor),
+            mock.patch.object(publisher, "publish_with_heartbeat", side_effect=capture_lease),
             mock.patch.object(publisher, "await_result", side_effect=slow_worker) as speech,
             mock.patch.object(publisher.time, "time", side_effect=lambda: clock),
         ):
@@ -1039,7 +1058,12 @@ class FailureTests(CycleHarness):
                     mock.patch.object(publisher, operation, side_effect=exception("failed")),
                     self.assertLogs(publisher.LOG, level="ERROR") as logs,
                 ):
-                    self.assertEqual(self.cycle(store=None), (0, 1, False))
+                    if stage == "speech":
+                        with self.assertRaises(publisher.SourceOperationalError) as caught:
+                            self.cycle(store=None)
+                        self.assertEqual(caught.exception.failed, 1)
+                    else:
+                        self.assertEqual(self.cycle(store=None), (0, 1, False))
                 report = next(self.quarantine.glob("*.error")).read_text(encoding="utf-8")
                 fields = dict(line.split("=", 1) for line in report.splitlines())
                 message = logs.output[-1]
@@ -1058,16 +1082,17 @@ class FailureTests(CycleHarness):
         write_recording(self.incoming, "a.mp3")
         original_write = publisher.atomic_write
 
-        def fail_output(path, content):
+        def fail_output(path, content, **kwargs):
             if path.suffix == ".md":
                 raise OSError("failed")
-            return original_write(path, content)
+            return original_write(path, content, **kwargs)
 
         with (
             mock.patch.object(publisher, "atomic_write", side_effect=fail_output),
             self.assertLogs(publisher.LOG, level="ERROR") as logs,
+            self.assertRaises(publisher.SourceOperationalError),
         ):
-            self.assertEqual(self.cycle(store=None), (0, 1, False))
+            self.cycle(store=None)
         self.assertIn("stage=output_write error_type=OSError reason=filesystem", logs.output[-1])
 
         instance = anonymizer()
@@ -1091,8 +1116,11 @@ class FailureTests(CycleHarness):
         write_recording(self.incoming, "a.mp3")
         with mock.patch.object(publisher, "transcribe_source", side_effect=RuntimeError("failed")):
             for now in (1000, 1060, 1180, 1420, 1900):
-                with self.assertLogs(publisher.LOG, level="ERROR") as logs:
-                    self.assertEqual(self.cycle(now=now), (0, 1, False))
+                with (
+                    self.assertLogs(publisher.LOG, level="ERROR") as logs,
+                    self.assertRaises(publisher.SourceOperationalError),
+                ):
+                    self.cycle(now=now)
                 job, _ = self.store.enqueue(
                     "ingest",
                     {"provider": SOURCE_NAME, "upstream_files": 1},
@@ -1108,6 +1136,7 @@ class FailureTests(CycleHarness):
                 self.assertIn(f"job={job.id}", logs.output[-1])
         self.assertEqual(job.state, "dead")
         self.assertEqual(job.attempts, 5)
+        self.assertEqual(job.last_error, "publication:SourceOperationalError")
         with (
             mock.patch.object(publisher, "publish_generation") as publish,
             self.assertLogs(publisher.LOG, level="ERROR") as logs,
@@ -1206,6 +1235,8 @@ class WorkerLifecycleTests(unittest.TestCase):
         missing = self.root / "missing.json"
         for path, failures in ((healthy, 0), (failing, 3)):
             status = Liveness(path)
+            if failures:
+                status.fail()
             status.finish(failures, 120)
             status.close()
         speech_worker.health_check(healthy)  # must not raise
@@ -1214,14 +1245,14 @@ class WorkerLifecycleTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             speech_worker.health_check(missing)
 
-    def test_decode_without_av_reports_content_free_limit_error(self):
+    def test_missing_decoder_is_an_operational_error(self):
         from karpathy_wiki_speech.types import decode_audio
 
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "tiny.mp3"
             path.write_bytes(b"nonempty")
             with mock.patch.dict(sys.modules, {"av": None}):
-                with self.assertRaisesRegex(LimitExceededError, "decoded"):
+                with self.assertRaises(ModuleNotFoundError):
                     decode_audio(str(path), DEFAULT_LIMITS)
 
     def test_worker_identity_is_stable_and_config_sensitive(self):
@@ -1323,6 +1354,365 @@ class PublisherOptionsTests(unittest.TestCase):
 
 
 class DurableCycleTests(CycleHarness):
+    def publish_with_failed_mapping_completion(self):
+        from karpathy_wiki_ingest_audio import publisher
+
+        write_recording(self.incoming, "original.mp3")
+        with (
+            mock.patch.object(publisher, "save_mapping", side_effect=PermissionError),
+            self.assertRaises(PermissionError),
+        ):
+            self.cycle(now=1000)
+
+    def test_expired_recovery_cannot_prune_competing_publishers_generation(self):
+        self.publish_with_failed_mapping_completion()
+        self.assert_stale_cannot_change_active_generation(pause_at="recovery", now=1060)
+
+    def test_expired_fresh_publication_cannot_activate_over_competing_publisher(self):
+        write_recording(self.incoming, "original.mp3")
+        self.assert_stale_cannot_change_active_generation(pause_at="activation", now=1000)
+
+    def test_recovery_rechecks_active_generation_before_pruning(self):
+        self.publish_with_failed_mapping_completion()
+        self.assert_stale_cannot_change_active_generation(
+            pause_at="recovery", now=1060, expire_lease=False
+        )
+
+    def test_stateless_publisher_cannot_enter_recovery_prune_fence(self):
+        self.assert_recovery_excludes_unleased_publisher(degraded=False, pause_at="prune")
+
+    def test_sqlite_fallback_cannot_enter_recovery_prune_fence(self):
+        self.assert_recovery_excludes_unleased_publisher(degraded=True, pause_at="prune")
+
+    def test_stateless_publisher_cannot_enter_recovery_mapping_fence(self):
+        self.assert_recovery_excludes_unleased_publisher(degraded=False, pause_at="mapping")
+
+    def assert_recovery_excludes_unleased_publisher(self, *, degraded, pause_at):
+        from karpathy_wiki_ingest_audio import publisher
+
+        self.publish_with_failed_mapping_completion()
+        original = self.active()
+        original_ids = load_mapping(self.mapping_dir)
+        prune_entered = threading.Event()
+        release_prune = threading.Event()
+        contender_attempted = threading.Event()
+        contender_blocked = threading.Event()
+        allow_successor_activation = threading.Event()
+        contender_thread = None
+        prune = publisher.prune_generations
+        save_mapping = publisher.save_mapping
+        flock = publisher.fcntl.flock
+        write_metadata = publisher.write_generation_metadata
+
+        def pause_recovery():
+            prune_entered.set()
+            if not release_prune.wait(10):
+                raise TimeoutError("test did not release recovery writer")
+
+        def pause_inside_prune(generations, keep):
+            if pause_at == "prune" and keep == original:
+                pause_recovery()
+            prune(generations, keep)
+
+        def pause_inside_mapping(*args, **kwargs):
+            if pause_at == "mapping":
+                pause_recovery()
+            save_mapping(*args, **kwargs)
+
+        def observe_contention(fd, operation):
+            if threading.current_thread() is contender_thread:
+                try:
+                    flock(fd, operation | publisher.fcntl.LOCK_NB)
+                except BlockingIOError:
+                    contender_blocked.set()
+                    contender_attempted.set()
+                    return flock(fd, operation)
+                return None
+            return flock(fd, operation)
+
+        def finish_successor_staging(*args):
+            write_metadata(*args)
+            if not allow_successor_activation.wait(10):
+                raise TimeoutError("test did not release successor activation")
+
+        def retry():
+            with closing(StateStore.open(self.root / "ingest.sqlite3")) as store:
+                return self.cycle(store=store, now=1060)
+
+        def contender():
+            nonlocal contender_thread
+            contender_thread = threading.current_thread()
+            store = None
+            if degraded:
+                store = mock.Mock(spec=StateStore)
+                store.expire_leases.side_effect = sqlite3.OperationalError
+            try:
+                return self.cycle(store=store, now=1060)
+            finally:
+                contender_attempted.set()
+
+        with (
+            mock.patch.object(publisher, "prune_generations", side_effect=pause_inside_prune),
+            mock.patch.object(publisher, "save_mapping", side_effect=pause_inside_mapping),
+            mock.patch.object(publisher.fcntl, "flock", side_effect=observe_contention),
+            mock.patch.object(
+                publisher, "write_generation_metadata", side_effect=finish_successor_staging
+            ),
+            ThreadPoolExecutor(max_workers=2) as tasks,
+        ):
+            recovery = tasks.submit(retry)
+            try:
+                try:
+                    self.assertTrue(prune_entered.wait(5))
+                    write_recording(self.incoming, "successor.mp3")
+                    successor = tasks.submit(contender)
+                    self.assertTrue(contender_attempted.wait(5))
+                    self.assertTrue(contender_blocked.is_set())
+                    self.assertEqual(self.active(), original)
+                    self.assertEqual(load_mapping(self.mapping_dir), original_ids)
+                finally:
+                    release_prune.set()
+                self.assertEqual(recovery.result(timeout=5), (0, 0, False))
+            finally:
+                allow_successor_activation.set()
+            self.assertEqual(successor.result(timeout=5), (1, 0, degraded))
+        current_ids = load_mapping(self.mapping_dir)
+        self.assertEqual(current_ids["original.mp3"], original_ids["original.mp3"])
+        self.assertIn("successor.mp3", current_ids)
+        self.assertNotEqual(self.active(), original)
+        self.assertTrue(self.active().is_dir())
+        self.assertEqual(
+            {item["source_key"] for item in self.manifest()["items"]}, set(current_ids.values())
+        )
+
+    def test_recovery_reloads_mapping_after_a_stateless_recording_rejection(self):
+        from karpathy_wiki_ingest_audio import publisher
+
+        self.publish_with_failed_mapping_completion()
+        original = self.active()
+        matching_generation = publisher.matching_generation
+        transcribe_source = publisher.transcribe_source
+
+        def reject_new_recording(work, *args, **kwargs):
+            if work.relative == "rejected.mp3":
+                raise LimitExceededError("synthetic rejected recording")
+            return transcribe_source(work, *args, **kwargs)
+
+        # Pause after examining the active publication, but before its recovery
+        # fence. A rejected stateless cycle can add IDs without changing current.
+        publication_lock = publisher.publication_lock
+        matched = False
+        newer_ids = {}
+
+        def match(*args):
+            nonlocal matched
+            generation = matching_generation(*args)
+            matched = generation is not None
+            return generation
+
+        @contextmanager
+        def interleave_before_recovery_lock(sanitized):
+            nonlocal matched, newer_ids
+            if matched:
+                matched = False
+                recording = self.incoming / "rejected.mp3"
+                write_recording(self.incoming, recording.name)
+                self.assertEqual(self.cycle(store=None), (0, 1, False))
+                self.assertEqual(self.active(), original)
+                newer_ids = load_mapping(self.mapping_dir)
+                recording.unlink()
+            with publication_lock(sanitized):
+                yield
+
+        with (
+            mock.patch.object(publisher, "matching_generation", side_effect=match),
+            mock.patch.object(
+                publisher, "publication_lock", side_effect=interleave_before_recovery_lock
+            ),
+            mock.patch.object(publisher, "transcribe_source", side_effect=reject_new_recording),
+            self.assertLogs(publisher.LOG, level="ERROR"),
+        ):
+            self.assertEqual(self.cycle(now=1060), (0, 0, False))
+        self.assertIn("rejected.mp3", newer_ids)
+        self.assertEqual(load_mapping(self.mapping_dir), newer_ids)
+        self.assertEqual(self.active(), original)
+
+    def assert_stale_cannot_change_active_generation(self, *, pause_at, now, expire_lease=True):
+        from karpathy_wiki_ingest_audio import publisher
+
+        ready = threading.Event()
+        waiting = threading.Event()
+        release = threading.Event()
+        publication_lock = publisher.publication_lock
+        matching_generation = publisher.matching_generation
+        write_metadata = publisher.write_generation_metadata
+        prune_generations = publisher.prune_generations
+        swap_active = publisher.swap_active
+
+        def pause_before_shared_write():
+            if ready.is_set() and not waiting.is_set():
+                waiting.set()
+                if not release.wait(10):
+                    raise TimeoutError("test did not release stale publisher")
+
+        @contextmanager
+        def pause_before_fence(sanitized):
+            pause_before_shared_write()
+            with publication_lock(sanitized):
+                yield
+
+        def pause_unfenced_prune(*args):
+            if pause_at == "recovery":
+                pause_before_shared_write()
+            prune_generations(*args)
+
+        def pause_unfenced_swap(*args):
+            if pause_at == "activation":
+                pause_before_shared_write()
+            swap_active(*args)
+
+        def mark_candidate_ready(*args):
+            write_metadata(*args)
+            ready.set()
+
+        def mark_recovery_ready(*args):
+            generation = matching_generation(*args)
+            if pause_at == "recovery":
+                ready.set()
+            return generation
+
+        def attempt():
+            with closing(StateStore.open(self.root / "ingest.sqlite3")) as store:
+                return self.cycle(store=store)
+
+        with (
+            mock.patch.object(publisher.time, "time", side_effect=lambda: now),
+            mock.patch.object(publisher, "publication_lock", side_effect=pause_before_fence),
+            mock.patch.object(publisher, "matching_generation", side_effect=mark_recovery_ready),
+            mock.patch.object(publisher, "prune_generations", side_effect=pause_unfenced_prune),
+            mock.patch.object(publisher, "swap_active", side_effect=pause_unfenced_swap),
+            mock.patch.object(
+                publisher, "write_generation_metadata", side_effect=mark_candidate_ready
+            ),
+            ThreadPoolExecutor(max_workers=1) as tasks,
+        ):
+            stale = tasks.submit(attempt)
+            try:
+                self.assertTrue(waiting.wait(5))
+                write_recording(self.incoming, "successor.mp3")
+                if expire_lease:
+                    now += 300
+                    changed, failed, degraded = self.cycle()
+                else:
+                    # The degraded publisher can change the active generation without a lease.
+                    changed, failed, degraded = self.cycle(store=None)
+                self.assertGreater(changed, 0)
+                self.assertEqual((failed, degraded), (0, False))
+                generation = self.active()
+                manifest = self.manifest()
+            finally:
+                release.set()
+            if expire_lease:
+                with self.assertRaises(StateError):
+                    stale.result(timeout=5)
+            else:
+                with self.assertRaisesRegex(RuntimeError, "active audio generation changed"):
+                    stale.result(timeout=5)
+
+        self.assertEqual(self.active(), generation)
+        self.assertTrue(generation.is_dir())
+        self.assertEqual(self.manifest(), manifest)
+        for item in manifest["items"]:
+            self.assertTrue((self.sanitized / item["source_path"]).is_file())
+
+    def test_returning_to_an_older_generation_does_not_skip_publication_recovery(self):
+        from karpathy_wiki_ingest_audio import publisher
+
+        write_recording(self.incoming, "original.mp3")
+        self.assertEqual(self.cycle(now=1000), (1, 0, False))
+        previous = self.active()
+        write_recording(self.incoming, "new.mp3")
+        with mock.patch.object(
+            publisher, "write_generation_metadata", side_effect=PermissionError
+        ) as write:
+            with self.assertRaises(PermissionError):
+                self.cycle(now=1100)
+            (self.incoming / "new.mp3").unlink()
+            with self.assertRaises(PermissionError):
+                self.cycle(now=1101)
+            with self.assertRaises(PermissionError):
+                self.cycle(now=1161)
+            self.assertEqual(write.call_count, 3)
+            self.assertEqual(self.active(), previous)
+
+        self.assertEqual(self.cycle(now=1281), (0, 0, False))
+        self.assertNotEqual(self.active(), previous)
+        self.assertFalse(
+            self.store.unresolved_ingest_failures(SOURCE_NAME, error_prefix="publication:")
+        )
+
+    def test_expired_mapping_retry_cannot_replace_competing_publishers_ids(self):
+        from karpathy_wiki_ingest_audio import publisher
+
+        write_recording(self.incoming, "original.mp3")
+        with (
+            mock.patch.object(publisher, "save_mapping", side_effect=PermissionError),
+            self.assertRaises(PermissionError),
+        ):
+            self.cycle(now=1000)
+
+        recovery_matched = threading.Event()
+        waiting_to_replace = threading.Event()
+        release = threading.Event()
+        matching_generation = publisher.matching_generation
+        publication_lock = publisher.publication_lock
+        now = 1060
+
+        def match(*args):
+            result = matching_generation(*args)
+            recovery_matched.set()
+            return result
+
+        @contextmanager
+        def pause_before_fence(sanitized):
+            if recovery_matched.is_set() and not waiting_to_replace.is_set():
+                waiting_to_replace.set()
+                if not release.wait(10):
+                    raise TimeoutError("test did not release mapping writer")
+            with publication_lock(sanitized):
+                yield
+
+        def retry():
+            with closing(StateStore.open(self.root / "ingest.sqlite3")) as store:
+                return self.cycle(store=store)
+
+        with (
+            mock.patch.object(publisher.time, "time", side_effect=lambda: now),
+            mock.patch.object(publisher, "matching_generation", side_effect=match),
+            mock.patch.object(publisher, "publication_lock", side_effect=pause_before_fence),
+            ThreadPoolExecutor(max_workers=1) as tasks,
+        ):
+            stale = tasks.submit(retry)
+            try:
+                self.assertTrue(waiting_to_replace.wait(5))
+                write_recording(self.incoming, "new.mp3")
+                self.assertEqual(self.cycle(), (0, 1, False))
+                self.assertNotIn("new.mp3", load_mapping(self.mapping_dir))
+
+                now = 1360
+                self.assertEqual(self.cycle(), (1, 0, False))
+                current_ids = load_mapping(self.mapping_dir)
+                self.assertIn("new.mp3", current_ids)
+                active = self.active()
+            finally:
+                release.set()
+            with self.assertRaises(StateError):
+                stale.result(timeout=5)
+
+        self.assertEqual(load_mapping(self.mapping_dir), current_ids)
+        self.assertEqual(self.active(), active)
+        self.assertFalse(list(self.mapping_dir.glob(".sources.json.*")))
+
     def test_worker_change_during_publication_keeps_previous_generation(self):
         from karpathy_wiki_ingest_audio import publisher
 
@@ -1375,6 +1765,40 @@ class DurableCycleTests(CycleHarness):
         metrics = self.store.metrics()
         self.assertEqual(metrics["jobs"][JOB_SUCCEEDED], 1)
         self.assertEqual(metrics["source_generations"], 1)
+
+    def test_reconciling_stateless_generation_does_not_republish_on_state_failure(self):
+        from karpathy_wiki_ingest_audio import publisher
+
+        write_recording(self.incoming, "meeting.mp3")
+        self.assertEqual(self.cycle(store=None), (1, 0, False))
+        generation = self.active()
+        with (
+            mock.patch.object(publisher, "publish_generation") as publish,
+            mock.patch.object(
+                self.store, "record_source_generation", side_effect=sqlite3.OperationalError
+            ),
+            self.assertLogs(publisher.LOG, level="ERROR"),
+        ):
+            self.assertEqual(self.cycle(now=1000), (0, 0, True))
+        publish.assert_not_called()
+        self.assertEqual(self.active(), generation)
+        self.assertEqual(self.cycle(now=1301), (0, 0, False))
+        self.assertEqual(self.store.metrics()["jobs"][JOB_SUCCEEDED], 1)
+        self.assertEqual(self.active(), generation)
+
+    def test_reconciling_published_job_retries_failed_generation_cleanup(self):
+        from karpathy_wiki_ingest_audio import publisher
+
+        write_recording(self.incoming, "meeting.mp3")
+        with mock.patch.object(publisher, "prune_generations", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                self.cycle(now=1000)
+            generation = self.active()
+            with self.assertRaises(PermissionError):
+                self.cycle(now=1060)
+        self.assertEqual(self.cycle(now=1179), (0, 1, False))
+        self.assertEqual(self.cycle(now=1180), (0, 0, False))
+        self.assertEqual(self.active(), generation)
 
 
 if __name__ == "__main__":
