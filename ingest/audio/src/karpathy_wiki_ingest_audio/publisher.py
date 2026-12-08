@@ -883,18 +883,22 @@ def process_cycle(
             if status is not None:
                 status.fail(blocking=not is_recording_quarantine(job.last_error))
             return 0, 1, False
-        if published_matches(sanitized, anonymizer, inventory, speech_identity):
-            # A previous cycle published the generation but died before
-            # completing the job; record and complete without republishing.
-            generation = active_generation(sanitized)
-            assert generation is not None
-            record_generation(store, sanitized, generation, anonymizer.fingerprint, now=moment)
-            store.complete(
-                lease.id, result={"generation": generation.name, "changed": 0}, now=moment
-            )
-            return 0, 0, False
+        already_published = published_matches(sanitized, anonymizer, inventory, speech_identity)
+        if already_published:
+            # A state-store error during completion must not trigger a second
+            # publication of a generation already known to be active.
+            published = (0, 0)
 
         def run_publish(guard: Callable[[], None]) -> tuple[int, int]:
+            if already_published:
+                # Existing publication errors do not distinguish a failed
+                # mapping write from failed cleanup after the manifest swap.
+                if job.last_error and job.last_error.startswith("publication:"):
+                    generation = active_generation(sanitized)
+                    assert generation is not None
+                    guard()
+                    prune_generations(sanitized / GENERATIONS_DIRECTORY, generation)
+                return 0, 0
             return publish_generation(
                 snapshot,
                 sanitized,
@@ -922,6 +926,8 @@ def process_cycle(
                 raise SourceOperationalError(failed)
             published = (changed, failed)
             if not failed:
+                # Keep the final mapping write part of durable completion,
+                # including when the generation didn't need to be rebuilt.
                 save_mapping(mapping, source_ids)
         except StateError:
             raise

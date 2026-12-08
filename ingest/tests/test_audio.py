@@ -8,6 +8,7 @@ deterministically without codecs or model downloads.
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -1387,6 +1388,40 @@ class DurableCycleTests(CycleHarness):
         metrics = self.store.metrics()
         self.assertEqual(metrics["jobs"][JOB_SUCCEEDED], 1)
         self.assertEqual(metrics["source_generations"], 1)
+
+    def test_reconciling_stateless_generation_does_not_republish_on_state_failure(self):
+        from karpathy_wiki_ingest_audio import publisher
+
+        write_recording(self.incoming, "meeting.mp3")
+        self.assertEqual(self.cycle(store=None), (1, 0, False))
+        generation = self.active()
+        with (
+            mock.patch.object(publisher, "publish_generation") as publish,
+            mock.patch.object(
+                self.store, "record_source_generation", side_effect=sqlite3.OperationalError
+            ),
+            self.assertLogs(publisher.LOG, level="ERROR"),
+        ):
+            self.assertEqual(self.cycle(now=1000), (0, 0, True))
+        publish.assert_not_called()
+        self.assertEqual(self.active(), generation)
+        self.assertEqual(self.cycle(now=1301), (0, 0, False))
+        self.assertEqual(self.store.metrics()["jobs"][JOB_SUCCEEDED], 1)
+        self.assertEqual(self.active(), generation)
+
+    def test_reconciling_published_job_retries_failed_generation_cleanup(self):
+        from karpathy_wiki_ingest_audio import publisher
+
+        write_recording(self.incoming, "meeting.mp3")
+        with mock.patch.object(publisher, "prune_generations", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                self.cycle(now=1000)
+            generation = self.active()
+            with self.assertRaises(PermissionError):
+                self.cycle(now=1060)
+        self.assertEqual(self.cycle(now=1179), (0, 1, False))
+        self.assertEqual(self.cycle(now=1180), (0, 0, False))
+        self.assertEqual(self.active(), generation)
 
 
 if __name__ == "__main__":

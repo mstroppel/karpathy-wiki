@@ -561,6 +561,72 @@ class StartupTests(unittest.TestCase):
             job = self.current_job(store)
             self.assertEqual(job.last_error, "publication:PermissionError")
 
+    def test_published_job_retries_mapping_write_after_restart(self):
+        self.settings.incoming.mkdir()
+        (self.settings.incoming / "valid.wav").write_bytes(b"synthetic recording")
+        status = Liveness(self.settings.speech_root / "worker-health.json")
+        self.addCleanup(status.close)
+        now = 1000
+        save_mapping = publisher.save_mapping
+        with (
+            patch.object(publisher, "time", wraps=publisher.time) as clock,
+            patch.object(
+                publisher, "publish_generation", wraps=publisher.publish_generation
+            ) as publish,
+            patch.object(publisher, "save_mapping", side_effect=PermissionError) as persist,
+        ):
+            clock.time.side_effect = lambda: now
+            self.exercise_pipeline(worker.FakeBackend(), status)
+            active = (self.settings.sanitized / "current").readlink()
+            manifest = (self.settings.sanitized / "manifest.json").read_bytes()
+            source_ids = publisher.load_mapping(self.settings.mapping)
+            self.assertIn("valid.wav", source_ids)
+            self.assert_compose_health(audio=1)
+            with closing(StateStore.open(self.state_path)) as store:
+                job = self.current_job(store)
+                self.assertEqual(
+                    (job.state, job.attempts, job.next_attempt_at), ("pending", 1, 1060)
+                )
+                self.assertEqual(job.last_error, "publication:PermissionError")
+
+            def restart():
+                self.settings.health_path.unlink()
+                self.run_audio(
+                    synchronize=lambda *args, **kwargs: self.assert_compose_health(audio=1)
+                )
+
+            now = 1059
+            restart()
+            persist.assert_called_once()
+            self.assert_compose_health(audio=1)
+
+            now = 1060
+            restart()
+            self.assertEqual(persist.call_count, 2)
+            self.assert_compose_health(audio=1)
+            self.assertIsNone(read_live(self.settings.health_path)["last_success_at"])
+            with closing(StateStore.open(self.state_path)) as store:
+                job = store.job(job.id)
+                self.assertEqual(
+                    (job.state, job.attempts, job.next_attempt_at), ("pending", 2, 1180)
+                )
+                self.assertEqual(job.last_error, "publication:PermissionError")
+
+            now = 1180
+            persist.side_effect = save_mapping
+            restart()
+            self.assertEqual(persist.call_count, 3)
+            persist.assert_called_with(self.settings.mapping, source_ids)
+            self.assert_compose_health()
+            self.assertIsNotNone(read_healthy(self.settings.health_path)["last_success_at"])
+            publish.assert_called_once()
+            self.assertEqual((self.settings.sanitized / "current").readlink(), active)
+            self.assertEqual((self.settings.sanitized / "manifest.json").read_bytes(), manifest)
+            self.assertEqual(publisher.load_mapping(self.settings.mapping), source_ids)
+            with closing(StateStore.open(self.state_path)) as store:
+                job = store.job(job.id)
+                self.assertEqual((job.state, job.attempts), ("succeeded", 3))
+
     def test_unavailable_mapping_blocks_startup_before_sync(self):
         status = Liveness(self.settings.speech_root / "worker-health.json")
         self.addCleanup(status.close)
