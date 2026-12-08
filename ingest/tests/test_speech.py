@@ -8,11 +8,13 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from karpathy_wiki_ingest_audio import speech_client
 from karpathy_wiki_speech import cache, worker
 from karpathy_wiki_speech.backends import FakeBackend
+from karpathy_wiki_speech.liveness import Liveness, read_healthy, read_live
+from karpathy_wiki_speech.mistral import HostedAuthenticationError
 from karpathy_wiki_speech.types import DEFAULT_LIMITS, TranscriptionOptions, file_revision
 
 
@@ -147,6 +149,46 @@ class CacheReplayTests(unittest.TestCase):
         self.assertEqual(
             speech_client.await_result(self.root, self.digest, self.options, 0), self.original
         )
+
+    def test_replay_does_not_clear_operational_failure_until_fresh_result(self):
+        now = Mock(return_value=1000)
+        stop = Mock(is_set=lambda: False, wait=lambda _: True)
+        retry_options = TranscriptionOptions(language="en")
+        with (
+            patch("karpathy_wiki_speech.liveness.time.time", now),
+            patch.object(worker, "worker_backend", return_value=self.backend),
+            patch.object(worker, "worker_identity", return_value="worker-1"),
+            patch.object(worker, "install_stop_handler", return_value=stop),
+        ):
+            status = Liveness(self.root / "worker-health.json")
+            self.addCleanup(status.close)
+            self.force_replay_request()
+            worker.run_monitored(self.root, once=False, status=status)
+            self.assertEqual(read_healthy(status.path)["last_success_at"], 1000)
+
+            now.return_value = 1010
+            speech_client.ensure_requested(self.root, self.digest, retry_options, self.reference)
+            with patch.object(self.backend, "transcribe", side_effect=HostedAuthenticationError):
+                worker.run_monitored(self.root, once=False, status=status)
+            with self.assertRaises(SystemExit):
+                worker.health_check(status.path)
+
+            now.return_value = 1020
+            self.force_replay_request()
+            with patch.object(self.backend, "transcribe", wraps=self.backend.transcribe) as backend:
+                worker.run_monitored(self.root, once=False, status=status)
+                backend.assert_not_called()
+            self.assertFalse(self.request_path.exists())
+            with self.assertRaises(SystemExit):
+                worker.health_check(status.path)
+            self.assertEqual(read_live(status.path)["last_success_at"], 1000)
+
+            now.return_value = 1030
+            speech_client.clear_failure(self.root, self.digest, retry_options)
+            speech_client.ensure_requested(self.root, self.digest, retry_options, self.reference)
+            worker.run_monitored(self.root, once=False, status=status)
+            self.assertIsNotNone(speech_client.load_result(self.root, self.digest, retry_options))
+            self.assertEqual(read_healthy(status.path)["last_success_at"], 1030)
 
     def test_empty_transcript_is_a_valid_cache_hit(self):
         assert self.original is not None
