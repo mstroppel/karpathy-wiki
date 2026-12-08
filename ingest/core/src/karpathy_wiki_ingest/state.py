@@ -492,14 +492,17 @@ class StateStore:
         jobs = [self._job(row) for row in rows]
         return [job for job in jobs if job is not None]
 
-    def supersede(self, job_id: str, *, now: int | None = None) -> Job:
+    def supersede(self, job_id: str, *, now: int | None = None, lease_id: str | None = None) -> Job:
         """Terminal transition for a pending job whose input no longer exists.
 
         Superseded accepted work cannot be recovered (its immutable input is
         gone), so it is recorded as terminal instead of pending forever.
+        When supplied, the lease must still be held at the time of transition.
         """
-        moment = _now() if now is None else now
         with self._transaction() as connection:
+            moment = _now() if now is None else now
+            if lease_id is not None:
+                self._held_lease_row(connection, lease_id, moment)
             row = self._job_row_for_update(connection, job_id)
             if row["state"] != JOB_PENDING:
                 raise StateError(f"job {job_id} in state {row['state']} cannot be superseded")
@@ -670,11 +673,13 @@ class StateStore:
         item_count: int,
         redaction_fingerprint: str | None = None,
         now: int | None = None,
+        lease_id: str | None = None,
     ) -> bool:
         """Record an immutable source generation; ``False`` if already known.
 
         ``manifest_revision`` is the SHA-256 of the generation's manifest, so
         a recorded generation can always be verified against the filesystem.
+        When supplied, the lease must still be held at the time of insertion.
         """
         _check_text(provider, "provider", _IDEMPOTENCY_KEY_LIMIT)
         _check_text(generation_id, "generation_id", _IDEMPOTENCY_KEY_LIMIT)
@@ -682,8 +687,10 @@ class StateStore:
             raise ValueError("manifest_revision must be a lowercase SHA-256 digest")
         if not isinstance(item_count, int) or isinstance(item_count, bool) or item_count < 0:
             raise ValueError("item_count must be a non-negative integer")
-        moment = _now() if now is None else now
         with self._transaction() as connection:
+            moment = _now() if now is None else now
+            if lease_id is not None:
+                self._held_lease_row(connection, lease_id, moment)
             cursor = connection.execute(
                 "INSERT OR IGNORE INTO source_generations"
                 " (provider, generation_id, manifest_revision, item_count,"

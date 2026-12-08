@@ -519,7 +519,8 @@ def canonical_phone(value: str) -> str:
     return digits
 
 
-type WriteFence = Callable[[], AbstractContextManager[None]]
+# This module is copied into the time-series image, which runs Python 3.11.
+WriteFence = Callable[[], AbstractContextManager[None]]
 
 
 def atomic_write(

@@ -695,6 +695,8 @@ class DaemonSchedulingTests(CycleHarness):
         stop_event = mock.Mock()
         stop_event.is_set.return_value = False
         instant_worker = publisher.await_result
+        publish_with_heartbeat = publisher.publish_with_heartbeat
+        renewal = None
         monitored = []
 
         def monitor(path):
@@ -708,11 +710,23 @@ class DaemonSchedulingTests(CycleHarness):
             sync_times.append(clock)
             write_recording(incoming, "meeting.mp3")
 
+        def capture_lease(work, store, lease_id, lease_seconds, **kwargs):
+            nonlocal renewal
+            renewal = lease_id, lease_seconds
+            return publish_with_heartbeat(work, store, lease_id, lease_seconds, **kwargs)
+
         def slow_worker(*args, **kwargs):
             nonlocal clock
             # Exceed the old 10m grace and launcher's 600s wait without completing
-            # the backlog. A real phase heartbeat remains healthy, not a cycle success.
-            clock += 1801
+            # the backlog. Simulate the renewals that accompany elapsed wall time.
+            assert renewal is not None
+            lease_id, lease_seconds = renewal
+            finished_at = clock + 1801
+            with closing(StateStore.open(self.root / "ingest.sqlite3")) as writer:
+                for renew_at in range(clock + lease_seconds // 3, finished_at, lease_seconds // 3):
+                    clock = renew_at
+                    writer.heartbeat(lease_id, lease_seconds=lease_seconds, now=clock)
+            clock = finished_at
             monitored[0].write()
             payload = read_healthy(self.root / "health.json")
             self.assertEqual(payload["phase"], "speech_wait")
@@ -752,6 +766,7 @@ class DaemonSchedulingTests(CycleHarness):
             mock.patch.object(publisher, "probe"),
             mock.patch.object(publisher, "wait_for_worker"),
             mock.patch.object(publisher, "Liveness", side_effect=monitor),
+            mock.patch.object(publisher, "publish_with_heartbeat", side_effect=capture_lease),
             mock.patch.object(publisher, "await_result", side_effect=slow_worker) as speech,
             mock.patch.object(publisher.time, "time", side_effect=lambda: clock),
         ):
@@ -1067,10 +1082,10 @@ class FailureTests(CycleHarness):
         write_recording(self.incoming, "a.mp3")
         original_write = publisher.atomic_write
 
-        def fail_output(path, content):
+        def fail_output(path, content, **kwargs):
             if path.suffix == ".md":
                 raise OSError("failed")
-            return original_write(path, content)
+            return original_write(path, content, **kwargs)
 
         with (
             mock.patch.object(publisher, "atomic_write", side_effect=fail_output),
@@ -1339,6 +1354,120 @@ class PublisherOptionsTests(unittest.TestCase):
 
 
 class DurableCycleTests(CycleHarness):
+    def test_expired_recovery_cannot_prune_competing_publishers_generation(self):
+        from karpathy_wiki_ingest_audio import publisher
+
+        write_recording(self.incoming, "original.mp3")
+        with (
+            mock.patch.object(publisher, "save_mapping", side_effect=PermissionError),
+            self.assertRaises(PermissionError),
+        ):
+            self.cycle(now=1000)
+
+        self.assert_stale_cannot_change_active_generation(pause_at="recovery", now=1060)
+
+    def test_expired_fresh_publication_cannot_activate_over_competing_publisher(self):
+        write_recording(self.incoming, "original.mp3")
+        self.assert_stale_cannot_change_active_generation(pause_at="activation", now=1000)
+
+    def test_recovery_rechecks_active_generation_before_pruning(self):
+        from karpathy_wiki_ingest_audio import publisher
+
+        write_recording(self.incoming, "original.mp3")
+        with (
+            mock.patch.object(publisher, "save_mapping", side_effect=PermissionError),
+            self.assertRaises(PermissionError),
+        ):
+            self.cycle(now=1000)
+
+        self.assert_stale_cannot_change_active_generation(
+            pause_at="recovery", now=1060, expire_lease=False
+        )
+
+    def assert_stale_cannot_change_active_generation(self, *, pause_at, now, expire_lease=True):
+        from karpathy_wiki_ingest_audio import publisher
+
+        ready = threading.Event()
+        waiting = threading.Event()
+        release = threading.Event()
+        lease_fence = StateStore.lease_fence
+        write_metadata = publisher.write_generation_metadata
+        prune_generations = publisher.prune_generations
+        swap_active = publisher.swap_active
+        if pause_at == "recovery":
+            ready.set()
+
+        def pause_before_shared_write():
+            if ready.is_set() and not waiting.is_set():
+                waiting.set()
+                if not release.wait(10):
+                    raise TimeoutError("test did not release stale publisher")
+
+        @contextmanager
+        def pause_before_fence(store, *args, **kwargs):
+            pause_before_shared_write()
+            with lease_fence(store, *args, **kwargs):
+                yield
+
+        def pause_unfenced_prune(*args):
+            if pause_at == "recovery":
+                pause_before_shared_write()
+            prune_generations(*args)
+
+        def pause_unfenced_swap(*args):
+            if pause_at == "activation":
+                pause_before_shared_write()
+            swap_active(*args)
+
+        def mark_candidate_ready(*args):
+            write_metadata(*args)
+            ready.set()
+
+        def attempt():
+            with closing(StateStore.open(self.root / "ingest.sqlite3")) as store:
+                return self.cycle(store=store)
+
+        with (
+            mock.patch.object(publisher.time, "time", side_effect=lambda: now),
+            mock.patch.object(
+                StateStore, "lease_fence", autospec=True, side_effect=pause_before_fence
+            ),
+            mock.patch.object(publisher, "prune_generations", side_effect=pause_unfenced_prune),
+            mock.patch.object(publisher, "swap_active", side_effect=pause_unfenced_swap),
+            mock.patch.object(
+                publisher, "write_generation_metadata", side_effect=mark_candidate_ready
+            ),
+            ThreadPoolExecutor(max_workers=1) as tasks,
+        ):
+            stale = tasks.submit(attempt)
+            try:
+                self.assertTrue(waiting.wait(5))
+                write_recording(self.incoming, "successor.mp3")
+                if expire_lease:
+                    now += 300
+                    changed, failed, degraded = self.cycle()
+                else:
+                    # The degraded publisher can change the active generation without a lease.
+                    changed, failed, degraded = self.cycle(store=None)
+                self.assertGreater(changed, 0)
+                self.assertEqual((failed, degraded), (0, False))
+                generation = self.active()
+                manifest = self.manifest()
+            finally:
+                release.set()
+            if expire_lease:
+                with self.assertRaises(StateError):
+                    stale.result(timeout=5)
+            else:
+                with self.assertRaisesRegex(RuntimeError, "generation changed during recovery"):
+                    stale.result(timeout=5)
+
+        self.assertEqual(self.active(), generation)
+        self.assertTrue(generation.is_dir())
+        self.assertEqual(self.manifest(), manifest)
+        for item in manifest["items"]:
+            self.assertTrue((self.sanitized / item["source_path"]).is_file())
+
     def test_returning_to_an_older_generation_does_not_skip_publication_recovery(self):
         from karpathy_wiki_ingest_audio import publisher
 

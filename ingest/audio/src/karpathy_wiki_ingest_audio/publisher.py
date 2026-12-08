@@ -61,6 +61,7 @@ from karpathy_wiki_ingest.state import (
     JOB_DEAD,
     JOB_SUCCEEDED,
     JOB_SUPERSEDED,
+    Job,
     StateError,
     StateStore,
 )
@@ -183,7 +184,7 @@ def build_sources(
     inventory: dict[str, str],
     source_ids: dict[str, str],
     *,
-    mapping_fence: WriteFence = nullcontext,
+    write_fence: WriteFence = nullcontext,
 ) -> list[SourceWork]:
     """Resolve identities for every discovered recording.
 
@@ -192,7 +193,7 @@ def build_sources(
     """
     work: list[SourceWork] = []
     for relative, audio_sha256 in sorted(inventory.items()):
-        source_id = resolve_identity(mapping, relative, source_ids, fence=mapping_fence)
+        source_id = resolve_identity(mapping, relative, source_ids, fence=write_fence)
         work.append(SourceWork(source_id=source_id, relative=relative, audio_sha256=audio_sha256))
     return work
 
@@ -300,7 +301,7 @@ def sanitize_into_generation(
     job_id: str | None = None,
     status: Liveness | None = None,
     phase_timeout: int = 600,
-    mapping_fence: WriteFence = nullcontext,
+    write_fence: WriteFence = nullcontext,
 ) -> tuple[list[ManifestItem], int, int]:
     """Render, redact, and validate every source into the fresh generation.
 
@@ -312,7 +313,7 @@ def sanitize_into_generation(
     failed = 0
     operational_failure = False
     changed = 0
-    for work in build_sources(mapping, inventory, source_ids, mapping_fence=mapping_fence):
+    for work in build_sources(mapping, inventory, source_ids, write_fence=write_fence):
         if status is not None:
             status.enter("source", phase_timeout)
         stage = "metadata_redaction"
@@ -372,7 +373,10 @@ def sanitize_into_generation(
             if previous_revisions.get(work.source_id) != revision:
                 changed += 1
             stage = "quarantine_cleanup"
-            (quarantine / f"{work.source_id}.error").unlink(missing_ok=True)
+            with write_fence():
+                (quarantine / f"{work.source_id}.error").unlink(missing_ok=True)
+        except StateError:
+            raise
         except (OSError, RuntimeError, ValueError) as error:
             if stage == "speech":
                 recording_rejected = isinstance(error, LimitExceededError) or (
@@ -389,7 +393,9 @@ def sanitize_into_generation(
             if status is not None:
                 status.fail(blocking=not recording_rejected)
             failed += 1
-            report_quarantine(quarantine, work.source_id, type(error).__name__, generation_name)
+            report_quarantine(
+                quarantine, work.source_id, type(error).__name__, generation_name, fence=write_fence
+            )
             reason = "detail_unavailable"
             if isinstance(error, SpeechTimeoutError):
                 reason = "timeout"
@@ -438,11 +444,17 @@ def write_generation_metadata(
 
 
 def report_quarantine(
-    quarantine: Path, source_id: str, error_type: str, generation_name: str
+    quarantine: Path,
+    source_id: str,
+    error_type: str,
+    generation_name: str,
+    *,
+    fence: WriteFence = nullcontext,
 ) -> None:
     atomic_write(
         quarantine / f"{source_id}.error",
         f"source_key={source_id}\ngeneration={generation_name}\nerror_type={error_type}\n",
+        fence=fence,
     )
 
 
@@ -546,29 +558,27 @@ def publish_generation(
     source_ids: dict[str, str],
     limits: TranscriptionLimits,
     speech_timeout: int,
-    commit_guard: Callable[[], None] | None = None,
     *,
     job_id: str | None = None,
     status: Liveness | None = None,
     phase_timeout: int = 600,
-    mapping_fence: WriteFence = nullcontext,
+    write_fence: WriteFence = nullcontext,
 ) -> tuple[int, int]:
     """Build a complete generation and publish it in one atomic step."""
     speech_identity = requested_options_identity(options, speech_root)
-    sanitized.mkdir(parents=True, exist_ok=True)
-    quarantine.mkdir(parents=True, exist_ok=True)
     generations = sanitized / GENERATIONS_DIRECTORY
-    generations.mkdir(exist_ok=True)
-    discard_abandoned_staging(generations)
-    for report in sorted(quarantine.rglob("*.error")):
-        report.unlink(missing_ok=True)
-
     staging = generations / f"{STAGING_PREFIX}{os.urandom(8).hex()}"
     generation = generations / new_generation_id()
-    previous = active_generation(sanitized)
+    with write_fence():
+        generations.mkdir(parents=True, exist_ok=True)
+        quarantine.mkdir(parents=True, exist_ok=True)
+        discard_abandoned_staging(generations)
+        for report in sorted(quarantine.rglob("*.error")):
+            report.unlink(missing_ok=True)
+        staging.mkdir()
+
     previous_revisions = read_active_revisions(sanitized)
     try:
-        staging.mkdir()
         items, changed, failed = sanitize_into_generation(
             snapshot,
             staging,
@@ -586,7 +596,7 @@ def publish_generation(
             job_id=job_id,
             status=status,
             phase_timeout=phase_timeout,
-            mapping_fence=mapping_fence,
+            write_fence=write_fence,
         )
         if status is not None:
             status.enter("publication", phase_timeout)
@@ -603,35 +613,35 @@ def publish_generation(
             # content-free, and retry backoff applies.
             shutil.rmtree(staging, ignore_errors=True)
             return 0, failed
-        if requested_options_identity(options, speech_root) != speech_identity:
-            raise RuntimeError("speech worker changed during publication; retry the cycle")
-        staging.rename(generation)
+        with write_fence():
+            if requested_options_identity(options, speech_root) != speech_identity:
+                raise RuntimeError("speech worker changed during publication; retry the cycle")
+            previous = active_generation(sanitized)
+            staging.rename(generation)
+            swap_active(sanitized, generation)
+            try:
+                write_manifest(
+                    sanitized / MANIFEST_FILENAME,
+                    build_manifest(
+                        SOURCE_NAME,
+                        items,
+                        revoked=revocations(items, previous_revisions, sanitized),
+                        errors=[],
+                        wiki_root=WIKI_ROOT,
+                    ),
+                )
+            except BaseException:
+                # Roll back before releasing the fence to a competing publisher.
+                if previous is not None and previous.is_dir():
+                    swap_active(sanitized, previous)
+                else:
+                    (sanitized / ACTIVE_SYMLINK).unlink(missing_ok=True)
+                shutil.rmtree(generation, ignore_errors=True)
+                raise
+            prune_generations(generations, generation)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
-    if commit_guard is not None:
-        commit_guard()
-    swap_active(sanitized, generation)
-    try:
-        write_manifest(
-            sanitized / MANIFEST_FILENAME,
-            build_manifest(
-                SOURCE_NAME,
-                items,
-                revoked=revocations(items, previous_revisions, sanitized),
-                errors=[],
-                wiki_root=WIKI_ROOT,
-            ),
-        )
-    except BaseException:
-        # Roll the publication back so readers keep the last coherent state.
-        if previous is not None and previous.is_dir():
-            swap_active(sanitized, previous)
-        else:
-            (sanitized / ACTIVE_SYMLINK).unlink(missing_ok=True)
-        shutil.rmtree(generation, ignore_errors=True)
-        raise
-    prune_generations(generations, generation)
     return changed, failed
 
 
@@ -653,77 +663,84 @@ def cycle_idempotency_key(
     return f"audio-generation:{hashlib.sha256(encoded).hexdigest()}"
 
 
-def published_matches(
+def matching_generation(
     sanitized: Path,
     anonymizer: TargetedAnonymizer,
     inventory: dict[str, str],
     speech_identity: str,
-) -> bool:
-    """Whether the active generation already publishes this exact cycle."""
+) -> Path | None:
+    """Return the active generation if it already publishes this exact cycle."""
     generation = active_generation(sanitized)
     if generation is None:
-        return False
+        return None
     try:
         metadata = json.loads(
             (generation / GENERATION_METADATA_FILENAME).read_text(encoding="utf-8")
         )
     except (OSError, ValueError):
-        return False
+        return None
     if (
         metadata.get("redaction_fingerprint") != anonymizer.fingerprint
         or metadata.get("speech_identity") != speech_identity
         or metadata.get("inventory_fingerprint") != inventory_fingerprint(inventory)
         or metadata.get("renderer_version") != RENDERER_VERSION
     ):
-        return False
+        return None
     try:
         payload = json.loads((sanitized / MANIFEST_FILENAME).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return False
+        return None
     if payload.get("source") != SOURCE_NAME or payload.get("wiki_root") != WIKI_ROOT:
-        return False
+        return None
     items = payload.get("items") if isinstance(payload, dict) else None
     if not isinstance(items, list):
-        return False
+        return None
     files = {
         path.relative_to(generation).as_posix(): file_revision(str(path))
         for path in generation.rglob("*")
         if path.is_file() and path != generation / GENERATION_METADATA_FILENAME
     }
     if len(items) != len(files):
-        return False
+        return None
     parsed: dict[str, str] = {}
     for item in items:
         if not isinstance(item, dict):
-            return False
+            return None
         source_key = item.get("source_key")
         if not isinstance(source_key, str) or not source_key or source_key in parsed:
-            return False
+            return None
         frontmatter = item.get("frontmatter")
         if not isinstance(frontmatter, dict):
-            return False
+            return None
         try:
             origin = check_relative_path(frontmatter.get("source_path"))
             relative = transcript_path_of(origin)
         except ValueError:
-            return False
+            return None
         if relative not in files:
-            return False
+            return None
         if item.get("source_path") != source_path_of(generation.name, origin):
-            return False
+            return None
         if item.get("source_revision") != files[relative]:
-            return False
+            return None
         parsed[relative] = files[relative]
-    return parsed == files
+    return generation if parsed == files else None
 
 
 def record_generation(
-    store: StateStore, sanitized: Path, generation: Path, fingerprint: str, *, now: int
+    store: StateStore,
+    sanitized: Path,
+    generation: Path,
+    fingerprint: str,
+    *,
+    lease_id: str,
+    now: int | None,
 ) -> None:
-    payload = json.loads((sanitized / MANIFEST_FILENAME).read_text(encoding="utf-8"))
+    manifest = (sanitized / MANIFEST_FILENAME).read_bytes()
+    payload = json.loads(manifest)
     items = payload.get("items") if isinstance(payload, dict) else None
     item_count = len(items) if isinstance(items, list) else 0
-    manifest_revision = hashlib.sha256((sanitized / MANIFEST_FILENAME).read_bytes()).hexdigest()
+    manifest_revision = hashlib.sha256(manifest).hexdigest()
     store.record_source_generation(
         SOURCE_NAME,
         generation.name,
@@ -731,11 +748,12 @@ def record_generation(
         item_count=item_count,
         redaction_fingerprint=fingerprint,
         now=now,
+        lease_id=lease_id,
     )
 
 
 def publish_with_heartbeat(
-    work: Callable[[Callable[[], None], WriteFence], tuple[int, int]],
+    work: Callable[[WriteFence], tuple[int, int]],
     store: StateStore,
     lease_id: str,
     lease_seconds: int,
@@ -749,10 +767,6 @@ def publish_with_heartbeat(
     renewed = threading.Event()
     renewed.set()
 
-    def guard() -> None:
-        if not renewed.is_set():
-            raise StateError(f"audio ingest lease {lease_id} lost; aborting the publication")
-
     def target() -> None:
         try:
             with closing(store.connect()) as writer:
@@ -760,10 +774,11 @@ def publish_with_heartbeat(
                 @contextmanager
                 def fence() -> Iterator[None]:
                     with writer.lease_fence(lease_id, clock=clock):
-                        guard()
+                        if not renewed.is_set():
+                            raise StateError(f"audio ingest lease {lease_id} lost")
                         yield
 
-                outcome["result"] = work(guard, fence)
+                outcome["result"] = work(fence)
         except BaseException as error:  # re-raised on the caller's thread
             outcome["error"] = error
         finally:
@@ -788,11 +803,17 @@ def publish_with_heartbeat(
     return result
 
 
-def supersede_lost_inputs(store: StateStore, current_job_id: str, *, now: int) -> None:
+def obsolete_jobs(store: StateStore, current_job_id: str) -> Iterator[Job]:
     for pending in store.pending_jobs("ingest"):
-        if pending.id == current_job_id or pending.payload.get("provider") != SOURCE_NAME:
-            continue
-        store.supersede(pending.id, now=now)
+        if pending.id != current_job_id and pending.payload.get("provider") == SOURCE_NAME:
+            yield pending
+
+
+def supersede_lost_inputs(
+    store: StateStore, current_job_id: str, *, lease_id: str, now: int | None
+) -> None:
+    for pending in obsolete_jobs(store, current_job_id):
+        store.supersede(pending.id, now=now, lease_id=lease_id)
         LOG.info(
             "Superseded audio ingest job %s: its upstream inventory no longer exists", pending.id
         )
@@ -868,7 +889,7 @@ def process_cycle(
     key = cycle_idempotency_key(anonymizer.fingerprint, inventory, speech_identity)
     lease_seconds = max(interval * 2, 300)
     published: tuple[int, int] | None = None
-    publication_started = False
+    lease_acquired = False
     try:
         store.expire_leases(now=clock())
         job, _ = store.enqueue(
@@ -877,7 +898,7 @@ def process_cycle(
             idempotency_key=key,
             now=clock(),
         )
-        succeeded_matches = job.state == JOB_SUCCEEDED and published_matches(
+        succeeded_matches = job.state == JOB_SUCCEEDED and matching_generation(
             sanitized, anonymizer, inventory, speech_identity
         )
         unresolved = store.unresolved_ingest_failures(
@@ -885,8 +906,8 @@ def process_cycle(
         )
         if unresolved and status is not None:
             status.fail(current_cycle=False)
-        if not unresolved and succeeded_matches:
-            supersede_lost_inputs(store, job.id, now=clock())
+        # Idle cycles may skip acquiring a lease only if there is no state to update.
+        if not unresolved and succeeded_matches and not any(obsolete_jobs(store, job.id)):
             LOG.info(
                 "Upstream and speech results unchanged; keeping generation %s",
                 (job.result or {}).get("generation"),
@@ -920,35 +941,33 @@ def process_cycle(
             if status is not None:
                 status.fail(blocking=bool(unresolved) or is_job_blocking(job.last_error))
             return 0, 1, False
-        supersede_lost_inputs(store, job.id, now=clock())
+        lease_acquired = True
+        supersede_lost_inputs(store, job.id, lease_id=lease.id, now=now)
         unresolved = store.unresolved_ingest_failures(
             SOURCE_NAME, error_prefix=PUBLICATION_ERROR_PREFIX
         )
         if unresolved and status is not None:
             status.fail(current_cycle=False)
         # A match for another job is not proof of recovery from a later fault.
-        already_published = not (unresolved - {job.id}) and published_matches(
-            sanitized, anonymizer, inventory, speech_identity
-        )
-        if already_published:
-            # A state-store error during completion must not trigger a second
-            # publication of a generation already known to be active.
-            published = (0, 0)
+        existing = None
+        if not (unresolved - {job.id}):
+            existing = matching_generation(sanitized, anonymizer, inventory, speech_identity)
 
-        def run_publish(guard: Callable[[], None], mapping_fence: WriteFence) -> tuple[int, int]:
+        def run_publish(write_fence: WriteFence) -> tuple[int, int]:
             nonlocal published
             # Another writer may have added identities since startup read the map.
             current_ids = load_mapping(mapping)
             source_ids.clear()
             source_ids.update(current_ids)
-            if already_published:
+            if existing is not None:
                 # Existing publication errors do not distinguish a failed
                 # mapping write from failed cleanup after the manifest swap.
-                if job.id in unresolved:
+                with write_fence():
                     generation = active_generation(sanitized)
-                    assert generation is not None
-                    guard()
-                    prune_generations(sanitized / GENERATIONS_DIRECTORY, generation)
+                    if generation != existing or not existing.is_dir():
+                        raise RuntimeError("active audio generation changed during recovery")
+                    if job.id in unresolved:
+                        prune_generations(sanitized / GENERATIONS_DIRECTORY, existing)
                 changed, failed = 0, 0
             else:
                 changed, failed = publish_generation(
@@ -963,11 +982,10 @@ def process_cycle(
                     source_ids,
                     limits,
                     speech_timeout,
-                    commit_guard=guard,
                     job_id=job.id,
                     status=status,
                     phase_timeout=phase_timeout,
-                    mapping_fence=mapping_fence,
+                    write_fence=write_fence,
                 )
             if failed and status is not None and status.cycle_blocked():
                 raise SourceOperationalError(failed)
@@ -975,10 +993,9 @@ def process_cycle(
             if not failed:
                 # Keep the final mapping write part of durable completion,
                 # including when the generation didn't need to be rebuilt.
-                save_mapping(mapping, source_ids, fence=mapping_fence)
+                save_mapping(mapping, source_ids, fence=write_fence)
             return changed, failed
 
-        publication_started = True
         try:
             changed, failed = publish_with_heartbeat(
                 run_publish, store, lease.id, lease_seconds, clock=clock, status=status
@@ -1004,23 +1021,23 @@ def process_cycle(
             return changed, failed, False
         generation = active_generation(sanitized)
         assert generation is not None
-        record_generation(store, sanitized, generation, anonymizer.fingerprint, now=clock())
+        record_generation(
+            store, sanitized, generation, anonymizer.fingerprint, lease_id=lease.id, now=now
+        )
         store.complete(
             lease.id, result={"generation": generation.name, "changed": changed}, now=now
         )
         return changed, failed, False
     except sqlite3.Error:
-        # Coordination is unavailable; publish without state, but never again
-        # in the same cycle and never outside the lease when the work already
-        # ran. The degraded cycle stays visible through the returned flag.
-        LOG.exception("Durable ingest state is unavailable; publishing without state")
+        # A cycle that acquired a lease must never resume work outside it.
+        LOG.exception("Durable audio ingest state is unavailable")
         if status is not None:
             status.fail()
-        if publication_started and published is None:
-            raise
         if published is not None:
             changed, failed = published
             return changed, failed, True
+        if lease_acquired:
+            raise
         changed, failed = publish_generation(
             snapshot,
             sanitized,
