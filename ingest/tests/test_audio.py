@@ -1354,7 +1354,7 @@ class PublisherOptionsTests(unittest.TestCase):
 
 
 class DurableCycleTests(CycleHarness):
-    def test_expired_recovery_cannot_prune_competing_publishers_generation(self):
+    def publish_with_failed_mapping_completion(self):
         from karpathy_wiki_ingest_audio import publisher
 
         write_recording(self.incoming, "original.mp3")
@@ -1364,6 +1364,8 @@ class DurableCycleTests(CycleHarness):
         ):
             self.cycle(now=1000)
 
+    def test_expired_recovery_cannot_prune_competing_publishers_generation(self):
+        self.publish_with_failed_mapping_completion()
         self.assert_stale_cannot_change_active_generation(pause_at="recovery", now=1060)
 
     def test_expired_fresh_publication_cannot_activate_over_competing_publisher(self):
@@ -1371,18 +1373,169 @@ class DurableCycleTests(CycleHarness):
         self.assert_stale_cannot_change_active_generation(pause_at="activation", now=1000)
 
     def test_recovery_rechecks_active_generation_before_pruning(self):
-        from karpathy_wiki_ingest_audio import publisher
-
-        write_recording(self.incoming, "original.mp3")
-        with (
-            mock.patch.object(publisher, "save_mapping", side_effect=PermissionError),
-            self.assertRaises(PermissionError),
-        ):
-            self.cycle(now=1000)
-
+        self.publish_with_failed_mapping_completion()
         self.assert_stale_cannot_change_active_generation(
             pause_at="recovery", now=1060, expire_lease=False
         )
+
+    def test_stateless_publisher_cannot_enter_recovery_prune_fence(self):
+        self.assert_recovery_excludes_unleased_publisher(degraded=False, pause_at="prune")
+
+    def test_sqlite_fallback_cannot_enter_recovery_prune_fence(self):
+        self.assert_recovery_excludes_unleased_publisher(degraded=True, pause_at="prune")
+
+    def test_stateless_publisher_cannot_enter_recovery_mapping_fence(self):
+        self.assert_recovery_excludes_unleased_publisher(degraded=False, pause_at="mapping")
+
+    def assert_recovery_excludes_unleased_publisher(self, *, degraded, pause_at):
+        from karpathy_wiki_ingest_audio import publisher
+
+        self.publish_with_failed_mapping_completion()
+        original = self.active()
+        original_ids = load_mapping(self.mapping_dir)
+        prune_entered = threading.Event()
+        release_prune = threading.Event()
+        contender_attempted = threading.Event()
+        contender_blocked = threading.Event()
+        allow_successor_activation = threading.Event()
+        contender_thread = None
+        prune = publisher.prune_generations
+        save_mapping = publisher.save_mapping
+        flock = publisher.fcntl.flock
+        write_metadata = publisher.write_generation_metadata
+
+        def pause_recovery():
+            prune_entered.set()
+            if not release_prune.wait(10):
+                raise TimeoutError("test did not release recovery writer")
+
+        def pause_inside_prune(generations, keep):
+            if pause_at == "prune" and keep == original:
+                pause_recovery()
+            prune(generations, keep)
+
+        def pause_inside_mapping(*args, **kwargs):
+            if pause_at == "mapping":
+                pause_recovery()
+            save_mapping(*args, **kwargs)
+
+        def observe_contention(fd, operation):
+            if threading.current_thread() is contender_thread:
+                try:
+                    flock(fd, operation | publisher.fcntl.LOCK_NB)
+                except BlockingIOError:
+                    contender_blocked.set()
+                    contender_attempted.set()
+                    return flock(fd, operation)
+                return None
+            return flock(fd, operation)
+
+        def finish_successor_staging(*args):
+            write_metadata(*args)
+            if not allow_successor_activation.wait(10):
+                raise TimeoutError("test did not release successor activation")
+
+        def retry():
+            with closing(StateStore.open(self.root / "ingest.sqlite3")) as store:
+                return self.cycle(store=store, now=1060)
+
+        def contender():
+            nonlocal contender_thread
+            contender_thread = threading.current_thread()
+            store = None
+            if degraded:
+                store = mock.Mock(spec=StateStore)
+                store.expire_leases.side_effect = sqlite3.OperationalError
+            try:
+                return self.cycle(store=store, now=1060)
+            finally:
+                contender_attempted.set()
+
+        with (
+            mock.patch.object(publisher, "prune_generations", side_effect=pause_inside_prune),
+            mock.patch.object(publisher, "save_mapping", side_effect=pause_inside_mapping),
+            mock.patch.object(publisher.fcntl, "flock", side_effect=observe_contention),
+            mock.patch.object(
+                publisher, "write_generation_metadata", side_effect=finish_successor_staging
+            ),
+            ThreadPoolExecutor(max_workers=2) as tasks,
+        ):
+            recovery = tasks.submit(retry)
+            try:
+                try:
+                    self.assertTrue(prune_entered.wait(5))
+                    write_recording(self.incoming, "successor.mp3")
+                    successor = tasks.submit(contender)
+                    self.assertTrue(contender_attempted.wait(5))
+                    self.assertTrue(contender_blocked.is_set())
+                    self.assertEqual(self.active(), original)
+                    self.assertEqual(load_mapping(self.mapping_dir), original_ids)
+                finally:
+                    release_prune.set()
+                self.assertEqual(recovery.result(timeout=5), (0, 0, False))
+            finally:
+                allow_successor_activation.set()
+            self.assertEqual(successor.result(timeout=5), (1, 0, degraded))
+        current_ids = load_mapping(self.mapping_dir)
+        self.assertEqual(current_ids["original.mp3"], original_ids["original.mp3"])
+        self.assertIn("successor.mp3", current_ids)
+        self.assertNotEqual(self.active(), original)
+        self.assertTrue(self.active().is_dir())
+        self.assertEqual(
+            {item["source_key"] for item in self.manifest()["items"]}, set(current_ids.values())
+        )
+
+    def test_recovery_reloads_mapping_after_a_stateless_recording_rejection(self):
+        from karpathy_wiki_ingest_audio import publisher
+
+        self.publish_with_failed_mapping_completion()
+        original = self.active()
+        matching_generation = publisher.matching_generation
+        transcribe_source = publisher.transcribe_source
+
+        def reject_new_recording(work, *args, **kwargs):
+            if work.relative == "rejected.mp3":
+                raise LimitExceededError("synthetic rejected recording")
+            return transcribe_source(work, *args, **kwargs)
+
+        # Pause after examining the active publication, but before its recovery
+        # fence. A rejected stateless cycle can add IDs without changing current.
+        publication_lock = publisher.publication_lock
+        matched = False
+        newer_ids = {}
+
+        def match(*args):
+            nonlocal matched
+            generation = matching_generation(*args)
+            matched = generation is not None
+            return generation
+
+        @contextmanager
+        def interleave_before_recovery_lock(sanitized):
+            nonlocal matched, newer_ids
+            if matched:
+                matched = False
+                recording = self.incoming / "rejected.mp3"
+                write_recording(self.incoming, recording.name)
+                self.assertEqual(self.cycle(store=None), (0, 1, False))
+                self.assertEqual(self.active(), original)
+                newer_ids = load_mapping(self.mapping_dir)
+                recording.unlink()
+            with publication_lock(sanitized):
+                yield
+
+        with (
+            mock.patch.object(publisher, "matching_generation", side_effect=match),
+            mock.patch.object(
+                publisher, "publication_lock", side_effect=interleave_before_recovery_lock
+            ),
+            mock.patch.object(publisher, "transcribe_source", side_effect=reject_new_recording),
+            self.assertLogs(publisher.LOG, level="ERROR"),
+        ):
+            self.assertEqual(self.cycle(now=1060), (0, 0, False))
+        self.assertIn("rejected.mp3", newer_ids)
+        self.assertEqual(load_mapping(self.mapping_dir), newer_ids)
+        self.assertEqual(self.active(), original)
 
     def assert_stale_cannot_change_active_generation(self, *, pause_at, now, expire_lease=True):
         from karpathy_wiki_ingest_audio import publisher
@@ -1390,12 +1543,11 @@ class DurableCycleTests(CycleHarness):
         ready = threading.Event()
         waiting = threading.Event()
         release = threading.Event()
-        lease_fence = StateStore.lease_fence
+        publication_lock = publisher.publication_lock
+        matching_generation = publisher.matching_generation
         write_metadata = publisher.write_generation_metadata
         prune_generations = publisher.prune_generations
         swap_active = publisher.swap_active
-        if pause_at == "recovery":
-            ready.set()
 
         def pause_before_shared_write():
             if ready.is_set() and not waiting.is_set():
@@ -1404,9 +1556,9 @@ class DurableCycleTests(CycleHarness):
                     raise TimeoutError("test did not release stale publisher")
 
         @contextmanager
-        def pause_before_fence(store, *args, **kwargs):
+        def pause_before_fence(sanitized):
             pause_before_shared_write()
-            with lease_fence(store, *args, **kwargs):
+            with publication_lock(sanitized):
                 yield
 
         def pause_unfenced_prune(*args):
@@ -1423,15 +1575,20 @@ class DurableCycleTests(CycleHarness):
             write_metadata(*args)
             ready.set()
 
+        def mark_recovery_ready(*args):
+            generation = matching_generation(*args)
+            if pause_at == "recovery":
+                ready.set()
+            return generation
+
         def attempt():
             with closing(StateStore.open(self.root / "ingest.sqlite3")) as store:
                 return self.cycle(store=store)
 
         with (
             mock.patch.object(publisher.time, "time", side_effect=lambda: now),
-            mock.patch.object(
-                StateStore, "lease_fence", autospec=True, side_effect=pause_before_fence
-            ),
+            mock.patch.object(publisher, "publication_lock", side_effect=pause_before_fence),
+            mock.patch.object(publisher, "matching_generation", side_effect=mark_recovery_ready),
             mock.patch.object(publisher, "prune_generations", side_effect=pause_unfenced_prune),
             mock.patch.object(publisher, "swap_active", side_effect=pause_unfenced_swap),
             mock.patch.object(
@@ -1459,7 +1616,7 @@ class DurableCycleTests(CycleHarness):
                 with self.assertRaises(StateError):
                     stale.result(timeout=5)
             else:
-                with self.assertRaisesRegex(RuntimeError, "generation changed during recovery"):
+                with self.assertRaisesRegex(RuntimeError, "active audio generation changed"):
                     stale.result(timeout=5)
 
         self.assertEqual(self.active(), generation)
@@ -1495,7 +1652,7 @@ class DurableCycleTests(CycleHarness):
         )
 
     def test_expired_mapping_retry_cannot_replace_competing_publishers_ids(self):
-        from karpathy_wiki_ingest_audio import identity, publisher
+        from karpathy_wiki_ingest_audio import publisher
 
         write_recording(self.incoming, "original.mp3")
         with (
@@ -1504,22 +1661,26 @@ class DurableCycleTests(CycleHarness):
         ):
             self.cycle(now=1000)
 
+        recovery_matched = threading.Event()
         waiting_to_replace = threading.Event()
         release = threading.Event()
-        atomic_write = identity.atomic_write
+        matching_generation = publisher.matching_generation
+        publication_lock = publisher.publication_lock
         now = 1060
 
-        def delayed_write(path, content, mode, *, fence):
-            @contextmanager
-            def pause_before_fence():
-                if not waiting_to_replace.is_set():
-                    waiting_to_replace.set()
-                    if not release.wait(10):
-                        raise TimeoutError("test did not release mapping writer")
-                with fence():
-                    yield
+        def match(*args):
+            result = matching_generation(*args)
+            recovery_matched.set()
+            return result
 
-            atomic_write(path, content, mode, fence=pause_before_fence)
+        @contextmanager
+        def pause_before_fence(sanitized):
+            if recovery_matched.is_set() and not waiting_to_replace.is_set():
+                waiting_to_replace.set()
+                if not release.wait(10):
+                    raise TimeoutError("test did not release mapping writer")
+            with publication_lock(sanitized):
+                yield
 
         def retry():
             with closing(StateStore.open(self.root / "ingest.sqlite3")) as store:
@@ -1527,7 +1688,8 @@ class DurableCycleTests(CycleHarness):
 
         with (
             mock.patch.object(publisher.time, "time", side_effect=lambda: now),
-            mock.patch.object(identity, "atomic_write", side_effect=delayed_write),
+            mock.patch.object(publisher, "matching_generation", side_effect=match),
+            mock.patch.object(publisher, "publication_lock", side_effect=pause_before_fence),
             ThreadPoolExecutor(max_workers=1) as tasks,
         ):
             stale = tasks.submit(retry)

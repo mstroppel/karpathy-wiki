@@ -67,9 +67,15 @@ def resolve_identity(
     source_id = own.get(relative)
     if source_id and is_valid_source_id(source_id):
         return source_id
-    source_id = new_source_id()
-    own[relative] = source_id
-    save_mapping(directory, own, fence=fence)
+    with fence():
+        # Another publisher may have assigned IDs since this cycle read the map.
+        current = load_mapping(directory)
+        source_id = current.get(relative)
+        if not source_id or not is_valid_source_id(source_id):
+            source_id = new_source_id()
+            current[relative] = source_id
+            save_mapping(directory, current)
+    own.update(current)
     return source_id
 
 
