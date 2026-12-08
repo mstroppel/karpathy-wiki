@@ -1394,7 +1394,9 @@ def run(once: bool) -> None:
                 limits = speech_limits()
                 wait_for_worker(environment.speech_root)
                 if current_worker_identity(environment.speech_root) is None:
-                    raise RuntimeError("the speech worker has not announced its processing identity")
+                    raise RuntimeError(
+                        "the speech worker has not announced its processing identity"
+                    )
                 operation = "source mapping read"
                 source_ids = load_mapping(mapping)
                 operation = "startup checks"
