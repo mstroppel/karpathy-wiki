@@ -127,13 +127,31 @@ def run_cycle(
     status: Liveness | None = None,
     processing_timeout: int = 43200,
 ) -> tuple[int, int]:
-    """Process every queued request; returns ``(completed, failed)``."""
+    """Return ``(completed, failed)`` for queued requests, including replays."""
+    completed, failed, _ = _run_cycle(
+        root, backend, pipeline, worker_tag, limits, decode, status, processing_timeout
+    )
+    return completed, failed
+
+
+def _run_cycle(
+    root: Path,
+    backend: SpeechBackend,
+    pipeline: TranscriptionOptions,
+    worker_tag: str,
+    limits: Any,
+    decode: bool,
+    status: Liveness | None,
+    processing_timeout: int,
+) -> tuple[int, int, int]:
+    """Process queued requests and count completed, failed, and fresh results."""
     from karpathy_wiki_speech.cache import requests_dir
 
     requests_dir(root).mkdir(parents=True, exist_ok=True)
     atomic_json(root / "worker-identity.json", {"identity": worker_tag})
     completed = 0
     failed = 0
+    fresh = 0
     for request in sorted(requests_dir(root).glob("*.json")):
         if status is not None:
             status.enter("transcribing", processing_timeout, ready=True)
@@ -162,9 +180,9 @@ def run_cycle(
                 status.fail()
             continue
         try:
-            completed += process_request(
-                root, backend, pipeline, worker_tag, payload, limits, decode
-            )
+            if process_request(root, backend, pipeline, worker_tag, payload, limits, decode):
+                fresh += 1
+            completed += 1
         except Exception as error:  # noqa: BLE001 - failure reports stay content-free
             LOG.error(
                 "Speech request %s failed with %s%s",
@@ -178,7 +196,7 @@ def run_cycle(
             if status is not None:
                 status.fail(blocking=not isinstance(error, LimitExceededError))
         request.unlink(missing_ok=True)
-    return completed, failed
+    return completed, failed, fresh
 
 
 def identifier_be_valid(identifier: str) -> bool:
@@ -231,8 +249,8 @@ def process_request(
     payload: dict[str, Any],
     limits: Any,
     decode: bool = True,
-) -> int:
-    """One request: verify, transcribe (or replay from cache), store."""
+) -> bool:
+    """Handle a request; return whether a fresh transcription was persisted."""
     from karpathy_wiki_speech.cache import load_cached_result
 
     audio_reference = str(payload["audio"])
@@ -255,7 +273,7 @@ def process_request(
             "Speech request %s replayed from cache",
             identifier_tail(identifier_of_request(payload)),
         )
-        return 1
+        return False
     audio_path = root / audio_reference
     if file_revision(str(audio_path)) != audio_sha256:
         raise ValueError("request audio hash does not match the recording")
@@ -268,7 +286,7 @@ def process_request(
     result = backend.transcribe(str(audio_path), decoded, requested)
     write_result(root, audio_sha256, requested, result, worker_tag)
     LOG.info("Speech request %s completed", identifier_tail(identifier_of_request(payload)))
-    return 1
+    return True
 
 
 def identifier_of_request(payload: dict[str, Any]) -> str:
@@ -429,8 +447,9 @@ def run_monitored(speech_root: Path, once: bool, status: Liveness) -> None:
     while not stop_event.is_set():
         completed = 0
         failure_count = 0
+        fresh = 0
         try:
-            completed, failure_count = run_cycle(
+            completed, failure_count, fresh = _run_cycle(
                 speech_root,
                 backend,
                 pipeline,
@@ -446,9 +465,9 @@ def run_monitored(speech_root: Path, once: bool, status: Liveness) -> None:
             LOG.exception("Speech worker cycle failed")
             status.fail()
             failure_count = 1
-        # Empty polls and rejected inputs don't establish recovery from a
-        # previous operational failure such as a cache write failure.
-        status.finish(failure_count, poll_seconds + 120, keep_failure=not completed)
+        # A replay doesn't exercise the backend or write a result.
+        keep_failure = not completed or (not fresh and status.blocking_failure)
+        status.finish(failure_count, poll_seconds + 120, keep_failure=keep_failure)
         if once:
             if status.failed:
                 raise SystemExit(1)

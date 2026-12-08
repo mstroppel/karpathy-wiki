@@ -178,7 +178,7 @@ class LivenessTests(unittest.TestCase):
             payload = read_healthy(self.path)
             self.assertEqual(payload["phase"], "transcribing")
             self.assertIsNone(payload["last_success_at"])
-            return 1
+            return True
 
         with (
             patch.object(worker, "parse_request", return_value={"synthetic": True}),

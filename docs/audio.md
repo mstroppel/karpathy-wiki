@@ -246,8 +246,9 @@ Actual work advances phases/progress; there is no deadline for the whole backlog
   An input rejection (for example a local or hosted size or duration limit) does
   not fail Compose health. Operational failures such as backend authentication,
   inability to read required state, and failed result writes do fail health.
-  The worker keeps that failure visible through empty polls; it can still
-  process other queued requests.
+  The worker keeps that failure visible through empty polls and cache replays.
+  It can still process other queued requests; a fresh transcription that is
+  successfully written can clear the failure.
   Long blocking backend calls have no finer progress proof: a
   wedged-but-alive backend is detected at this configured deadline, not instantly;
 - `idle`: waiting for work or the next cycle, bounded by the configured pause
