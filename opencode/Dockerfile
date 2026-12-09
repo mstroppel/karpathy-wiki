@@ -4,8 +4,8 @@ FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad
 # the pinned sha512 digest (hex) for the supported amd64 architecture.
 # Update the digest together with OPENCODE_VERSION; the scheduled
 # OpenCode update workflow opens a pull request that bumps both.
-ARG OPENCODE_VERSION=2.4.6
-ARG OPENCODE_SHA512_LINUX_X64=c93808855579d8d0206db45067ea7f63b9e11885cbbaa2505e313a2e95578e597bed8b2315da4eaf1d705d61dfb305e86479f0a58e0c10a7f92b3e34781054ea
+ARG OPENCODE_VERSION=2.5.0
+ARG OPENCODE_SHA512_LINUX_X64=6290e77dda131c6a98d0623370de540bd14b480b8bab84c65bab61779dc46f743f5d6da7c01dd4eeac658ad8f11470dd062d6a8e914698326173b60e22c66963
 ARG TARGETARCH
 ARG APP_UID=1000
 ARG APP_GID=100
