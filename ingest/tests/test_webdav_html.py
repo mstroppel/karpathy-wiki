@@ -67,6 +67,66 @@ class HtmlRedactionTests(unittest.TestCase):
         source = '<p title="Max&#32;Mustermann">Max <b>Mustermann</b></p>'
         self.assertEqual(redact_html(source, anonymizer), '<p title="[PERSON]">[PERSON]<b></b></p>')
 
+    def test_middle_name_sequence_wins_over_first_name_across_inline_markup(self):
+        anonymizer = TargetedAnonymizer.from_config(
+            {
+                "people": [
+                    {
+                        "first_name": "Vorname",
+                        "middle_names": ["Zweitname", "Drittname"],
+                        "last_name": "Nachname",
+                        "replacement": "[KIND]",
+                    }
+                ]
+            }
+        )
+        self.assertEqual(
+            redact_html("<p>Vorname <em>Drittname</em> Zweitname!</p>", anonymizer),
+            "<p>[KIND]<em></em>!</p>",
+        )
+        self.assertEqual(
+            redact_html(
+                "<p><em>Vorname Drittname</em> Nachname Vorname <b>Drittname Nachname</b></p>",
+                anonymizer,
+            ),
+            "<p><em>[KIND]</em> [KIND]<b></b></p>",
+        )
+
+    def test_middle_name_sequence_overlap_across_html_views_fails_closed(self):
+        anonymizer = TargetedAnonymizer.from_config(
+            {
+                "people": [
+                    {
+                        "first_name": "Alexander",
+                        "middle_names": ["Maria"],
+                        "last_name": "Muster",
+                        "replacement": "[PERSON_1]",
+                    },
+                    {"values": ["Maria &amp; X"], "replacement": "[PERSON_2]"},
+                ]
+            }
+        )
+        with self.assertRaisesRegex(PrivacyValidationError, "overlapping HTML match"):
+            redact_html("<p>Alexander <em>Maria &amp; X</em></p>", anonymizer)
+
+    def test_middle_name_and_phone_overlap_is_redacted_across_inline_markup(self):
+        anonymizer = TargetedAnonymizer.from_config(
+            {
+                "people": [
+                    {
+                        "first_name": "Alex",
+                        "middle_names": ["123"],
+                        "last_name": "Muster",
+                        "replacement": "[PERSON_1]",
+                    }
+                ],
+                "phones": [{"replacement": "[PHONE]", "values": ["123 4567"]}],
+            }
+        )
+        self.assertEqual(
+            redact_html("<p>Alex <em>123</em> 4567</p>", anonymizer), "<p>[PERSON_1]<em></em></p>"
+        )
+
     def test_cross_tag_full_name_wins_over_different_short_placeholder(self):
         anonymizer = TargetedAnonymizer.from_config(
             {
@@ -105,10 +165,9 @@ class HtmlRedactionTests(unittest.TestCase):
             }
         )
         matches = anonymizer.locate("Max Mustermann; Max; +49 123 456789")
-        self.assertEqual(
-            [(match.replacement, match.priority) for match in matches],
-            [("[FULL]", 0), ("[FIRST]", 1), ("[PHONE]", 2)],
-        )
+        self.assertEqual([match.replacement for match in matches], ["[FULL]", "[FIRST]", "[PHONE]"])
+        self.assertLess(matches[0].priority, matches[1].priority)
+        self.assertLess(matches[1].priority, matches[2].priority)
 
     def test_matching_tag_name_fails_closed(self):
         anonymizer = TargetedAnonymizer.from_config(
