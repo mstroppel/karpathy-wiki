@@ -40,7 +40,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -385,7 +385,7 @@ def sanitize_into_generation(
     status: Liveness | None = None,
     phase_timeout: int = 600,
     write_fence: WriteFence = nullcontext,
-) -> tuple[list[ManifestItem], dict[str, dict[str, str]], list[dict[str, str]], int, int]:
+) -> tuple[list[ManifestItem], dict[str, dict[str, str]], list[dict[str, str]], int, int, bool]:
     """Render, redact, and validate every source into the fresh generation.
 
     Record content-free quarantine diagnostics and finish processing the
@@ -398,6 +398,7 @@ def sanitize_into_generation(
     failed = 0
     operational_failure = False
     changed = 0
+    skipped_overlong = False
     for work in build_sources(mapping, inventory, source_ids, write_fence=write_fence):
         if status is not None:
             status.enter("source", phase_timeout)
@@ -426,9 +427,33 @@ def sanitize_into_generation(
             if result is None:
                 if status is not None:
                     status.enter("speech_wait", speech_timeout)
-                result = transcribe_source(
-                    work, snapshot, speech_root, options, limits, speech_timeout
-                )
+                try:
+                    result = transcribe_source(
+                        work, snapshot, speech_root, options, limits, speech_timeout
+                    )
+                except SpeechProcessingError as error:
+                    if not error.hosted_duration_exceeded:
+                        raise
+                    skipped_overlong = True
+                    LOG.warning("Audio source %s skipped: hosted duration limit", work.source_id)
+                    if previous is None or prior_document is None:
+                        continue
+                    # The replacement is too long. Keep the last accepted
+                    # audio revision and apply the current redaction policy.
+                    old_hash = parse_frontmatter_fields(prior_document).get("source_audio_sha256")
+                    if not isinstance(old_hash, str) or not REVISION_RE.fullmatch(old_hash):
+                        raise PublishedSpeechUnavailable(
+                            "published audio hash is unavailable"
+                        ) from error
+                    work = replace(work, audio_sha256=old_hash)
+                    accepted = published_result(
+                        previous, work, prior_document, written_at_ns, speech_root
+                    )
+                    if accepted is None:
+                        raise PublishedSpeechUnavailable(
+                            "published audio revision is unavailable"
+                        ) from error
+                    result = accepted
             if result.cache_identity is None:
                 raise PublishedSpeechUnavailable("speech result has no verified reference")
             if status is not None:
@@ -540,7 +565,7 @@ def sanitize_into_generation(
             )
     if operational_failure:
         raise SourceOperationalError(failed)
-    return items, speech_results, reviews, changed, failed
+    return items, speech_results, reviews, changed, failed, skipped_overlong
 
 
 def inventory_fingerprint(inventory: dict[str, str]) -> str:
@@ -556,6 +581,7 @@ def write_generation_metadata(
     inventory: dict[str, str],
     speech_results: dict[str, dict[str, str]],
     job_id: str | None,
+    overlong_worker: str | None,
 ) -> None:
     metadata = {
         "generation": generation_name,
@@ -566,6 +592,8 @@ def write_generation_metadata(
         "renderer_version": RENDERER_VERSION,
         "job_id": job_id,
     }
+    if overlong_worker is not None:
+        metadata["overlong_worker"] = overlong_worker
     atomic_write(
         staging / GENERATION_METADATA_FILENAME,
         json.dumps(metadata, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
@@ -754,7 +782,7 @@ def publish_generation(
         marker.touch()
 
     try:
-        items, speech_results, reviews, changed, failed = sanitize_into_generation(
+        items, speech_results, reviews, changed, failed, skipped = sanitize_into_generation(
             snapshot,
             staging,
             generation.name,
@@ -782,6 +810,7 @@ def publish_generation(
             inventory,
             speech_results,
             job_id,
+            worker if skipped else None,
         )
         if failed:
             # A generation is all-or-nothing: the last successful generation
@@ -845,6 +874,7 @@ def matching_publication(
     sanitized: Path,
     anonymizer: TargetedAnonymizer,
     inventory: dict[str, str],
+    speech_root: Path,
 ) -> PublishedGeneration | None:
     """Return the active generation if it already publishes this exact cycle."""
     try:
@@ -855,6 +885,10 @@ def matching_publication(
         return None
     metadata = previous.metadata
     generation = previous.directory
+    if "overlong_worker" in metadata and metadata["overlong_worker"] != current_worker_identity(
+        speech_root
+    ):
+        return None
     if (
         metadata.get("redaction_fingerprint") != anonymizer.fingerprint
         or metadata.get("inventory_fingerprint") != inventory_fingerprint(inventory)
@@ -1090,7 +1124,7 @@ def process_cycle(
 
     def publish_without_store(*, degraded: bool) -> tuple[int, int, bool]:
         with publication_lock(sanitized):
-            if matching_publication(sanitized, anonymizer, inventory) is not None:
+            if matching_publication(sanitized, anonymizer, inventory, speech_root) is not None:
                 return 0, 0, degraded
         changed, failed = publish_generation(
             snapshot,
@@ -1141,7 +1175,7 @@ def process_cycle(
         succeeded_matches = False
         if job.state == JOB_SUCCEEDED or speech_bound:
             with publication_lock(sanitized):
-                publication = matching_publication(sanitized, anonymizer, inventory)
+                publication = matching_publication(sanitized, anonymizer, inventory, speech_root)
             if publication is not None:
                 if job.state == JOB_SUCCEEDED:
                     succeeded_matches = True
@@ -1207,7 +1241,7 @@ def process_cycle(
         existing = None
         if not (unresolved - {job.id}):
             with publication_lock(sanitized):
-                publication = matching_publication(sanitized, anonymizer, inventory)
+                publication = matching_publication(sanitized, anonymizer, inventory, speech_root)
                 if publication is not None:
                     if speech_bound and publication.metadata.get("job_id") != job.id:
                         store.fail(lease.id, error="publication:UncertainAudioJob", now=now)

@@ -166,6 +166,10 @@ is uploaded or billed. Lower them per host with
 `SPEECH_MISTRAL_MAX_BYTES` and `SPEECH_MISTRAL_MAX_DURATION_SECONDS`;
 raising them is possible, but a recording the account does not accept is
 then rejected by the API instead (content-free, after the upload started).
+When the local Mistral duration check skips a recording, the other recordings
+can still publish. A previously published version of the skipped recording
+keeps its accepted transcript. Changes to the recording or speech worker
+configuration allow it to be considered again.
 Note that the general extension list also allows `.m4a`, `.mp4`, and
 `.opus`, which this service does not document support for; recordings in
 those formats fail content-free in this mode.

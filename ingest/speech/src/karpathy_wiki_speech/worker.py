@@ -35,7 +35,7 @@ from typing import Any
 
 from karpathy_wiki_speech.backends import FakeBackend, FasterWhisperBackend, SpeechBackend
 from karpathy_wiki_speech.liveness import Liveness, positive_seconds, read_healthy
-from karpathy_wiki_speech.mistral import MistralBackend
+from karpathy_wiki_speech.mistral import HostedDurationLimitError, MistralBackend
 from karpathy_wiki_speech.types import (
     DecodedAudio,
     LimitExceededError,
@@ -182,6 +182,12 @@ def _run_cycle(
         try:
             if process_request(root, backend, pipeline, worker_tag, payload, limits, decode):
                 fresh += 1
+            completed += 1
+        except HostedDurationLimitError:
+            write_failure(root, identifier, f"processing:{HostedDurationLimitError.__name__}")
+            LOG.warning(
+                "Speech request %s skipped: hosted duration limit", identifier_tail(identifier)
+            )
             completed += 1
         except Exception as error:  # noqa: BLE001 - failure reports stay content-free
             LOG.error(

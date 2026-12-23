@@ -18,13 +18,16 @@ from karpathy_wiki_ingest_audio.connector import probe, synchronize
 from karpathy_wiki_ingest_audio.speech_client import await_result
 from karpathy_wiki_speech import worker
 from karpathy_wiki_speech.liveness import Liveness, read_healthy, read_live
-from karpathy_wiki_speech.mistral import HostedInputLimitError
+from karpathy_wiki_speech.mistral import HostedDurationLimitError, HostedInputLimitError
 from karpathy_wiki_speech.types import DEFAULT_LIMITS, TranscriptionOptions, file_revision
 
 
 class SelectiveBackend(worker.FakeBackend):
     def transcribe(self, path, decoded, options):
-        if Path(path).read_bytes() == b"synthetic rejection":
+        recording = Path(path).read_bytes()
+        if recording == b"synthetic overlong":
+            raise HostedDurationLimitError("synthetic overlong")
+        if recording == b"synthetic rejection":
             raise HostedInputLimitError("synthetic rejection")
         return super().transcribe(path, decoded, options)
 
@@ -488,6 +491,48 @@ class StartupTests(unittest.TestCase):
         self.assertEqual(current.readlink(), previous)
         self.assertEqual(manifest_path.read_bytes(), manifest)
         self.assert_compose_health()
+
+    def test_hosted_duration_skip_publishes_other_audio_and_preserves_previous_revision(self):
+        self.settings.incoming.mkdir()
+        previous = self.settings.incoming / "previous.wav"
+        previous.write_bytes(b"synthetic previous")
+        status = Liveness(self.settings.speech_root / "worker-health.json")
+        self.addCleanup(status.close)
+        backend = SelectiveBackend()
+        self.exercise_pipeline(backend, status)
+        published = publisher.read_publication(self.settings.sanitized)
+        assert published is not None
+        previous_id, previous_item = next(iter(published.items.items()))
+
+        previous.write_bytes(b"synthetic overlong")
+        (self.settings.incoming / "new-overlong.wav").write_bytes(b"synthetic overlong")
+        (self.settings.incoming / "good.wav").write_bytes(b"synthetic good")
+        self.exercise_pipeline(backend, status, once=True)
+        current = publisher.read_publication(self.settings.sanitized)
+        assert current is not None
+        self.assertNotEqual(current.directory, published.directory)
+        self.assertEqual(len(current.items), 2)
+        self.assertEqual(
+            current.items[previous_id]["source_revision"], previous_item["source_revision"]
+        )
+        self.assertNotIn(previous_id, current.revoked)
+        self.assertFalse(list(self.settings.quarantine.glob("*.error")))
+        for path in (status.path, self.settings.health_path):
+            self.assertEqual(read_healthy(path)["failed"], 0)
+        with closing(StateStore.open(self.state_path)) as store:
+            self.assertEqual(self.current_job(store).state, "succeeded")
+
+        self.exercise_pipeline(backend, status, once=True)
+        unchanged = publisher.read_publication(self.settings.sanitized)
+        assert unchanged is not None
+        self.assertEqual(unchanged.directory, current.directory)
+
+        with patch.object(worker, "worker_identity", return_value="b" * 64):
+            self.exercise_pipeline(worker.FakeBackend(), status, once=True)
+        retried = publisher.read_publication(self.settings.sanitized)
+        assert retried is not None
+        self.assertEqual(len(retried.items), 3)
+        self.assertNotIn("overlong_worker", retried.metadata)
 
     def test_worker_once_exits_nonzero_for_a_recording_rejection(self):
         source = self.settings.incoming / "limit.wav"
