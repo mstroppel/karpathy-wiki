@@ -276,6 +276,23 @@ class IngestTests(unittest.TestCase):
         anonymizer = TargetedAnonymizer.from_config({"people": people})
         self.assertEqual(anonymizer.anonymize("Anna Bea Dora Clara")[0], "[PERSON_1]")
 
+    def test_middle_name_conflict_accounts_for_optional_literal_spacing(self):
+        people = [
+            {
+                "replacement": "[PERSON_1]",
+                "first_name": "Anna,Bea",
+                "middle_names": ["Clara", "Dora"],
+                "last_name": "Muster",
+            },
+            {"replacement": "[PERSON_2]", "values": ["Anna, Bea Dora"]},
+        ]
+        with self.assertRaisesRegex(ValueError, "one literal value has multiple replacements"):
+            TargetedAnonymizer.from_config({"people": people})
+
+        people[1]["replacement"] = "[PERSON_1]"
+        anonymizer = TargetedAnonymizer.from_config({"people": people})
+        self.assertEqual(anonymizer.anonymize("Anna,Bea Dora"), ("[PERSON_1]", Counter(PERSON=1)))
+
     def test_overlapping_private_values_are_removed_with_a_middle_name_sequence(self):
         anonymizer = TargetedAnonymizer.from_config(
             {

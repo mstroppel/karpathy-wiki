@@ -341,9 +341,11 @@ class TargetedAnonymizer:
 
         if not literals and not phone_replacements:
             raise ValueError("at least one redaction value must be configured")
+        structured_names = structured_first_names | structured_last_names
         for _, replacement, value in literals:
             if any(
-                rule.replacement != replacement and (0, len(value)) in rule.spans(value)
+                rule.replacement != replacement
+                and rule.sequence.overlaps_literal(value, structured=value in structured_names)
                 for rule in given_name_rules
             ):
                 raise ValueError("one literal value has multiple replacements")

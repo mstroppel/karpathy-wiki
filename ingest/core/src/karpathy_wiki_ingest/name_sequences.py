@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, replace
 from itertools import product
 
@@ -80,9 +80,21 @@ class GivenNameSequence:
                 )
 
     def overlaps(self, other: GivenNameSequence) -> bool:
+        return self._overlaps(other, other.starts())
+
+    def overlaps_literal(self, value: str, *, structured: bool) -> bool:
+        # Standalone first/surname rules use exact spacing and support Markdown
+        # emphasis. Other literals use the same flexible separators as names.
+        starts = [NamePath(tuple(value) if structured else name_part(value), None, False, False)]
+        if structured:
+            for opening, closing in product(("_", "__"), ("", "_", "__")):
+                starts.append(NamePath(tuple(opening + value + closing), None, False, False))
+        return self._overlaps(self, starts)
+
+    def _overlaps(self, other: GivenNameSequence, other_starts: Iterable[NamePath]) -> bool:
         # Explore only spellings that the two rules can consume together,
         # remembering visited pairs instead of listing name permutations.
-        pending = list(product(self.starts(), other.starts()))
+        pending = list(product(self.starts(), other_starts))
         seen = set(pending)
         while pending:
             left, right = pending.pop()
