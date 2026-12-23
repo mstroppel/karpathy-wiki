@@ -234,6 +234,25 @@ class IngestTests(unittest.TestCase):
         source = "Vorname Marie Luise Marie Marie Marie"
         self.assertEqual(anonymizer.anonymize(source), ("[KIND] Marie", Counter(PERSON=1)))
 
+    def test_middle_name_equal_to_first_name_does_not_merge_two_mentions(self):
+        anonymizer = TargetedAnonymizer.from_config(
+            {
+                "people": [
+                    {
+                        "replacement": "[KIND]",
+                        "first_name": "Anna",
+                        "middle_names": ["Anna"],
+                        "last_name": "Muster",
+                    }
+                ]
+            }
+        )
+        source = "Anna Anna Anna"
+        self.assertEqual(anonymizer.anonymize(source), ("[KIND] [KIND]", Counter(PERSON=2)))
+        self.assertEqual(
+            [(match.start, match.end) for match in anonymizer.locate(source)], [(0, 9), (10, 14)]
+        )
+
     def test_middle_name_sequence_conflicting_with_alias_fails_configuration(self):
         with self.assertRaisesRegex(ValueError, "one literal value has multiple replacements"):
             TargetedAnonymizer.from_config(

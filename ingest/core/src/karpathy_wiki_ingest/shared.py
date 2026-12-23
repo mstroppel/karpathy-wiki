@@ -446,7 +446,18 @@ class TargetedAnonymizer:
                 matches[span] = DenyMatch(
                     start, end, rule.replacement, "PERSON", (-length, index), derived_name=True
                 )
-        return list(matches.values())
+        # A first name inside an already matched name can also begin a second
+        # parse of that same person's remaining names. Keep the leftmost
+        # complete match; otherwise overlap coverage would consume too many.
+        selected: list[DenyMatch] = []
+        ends_by_replacement: dict[str, int] = {}
+        for match in sorted(
+            matches.values(), key=lambda candidate: (candidate.start, -candidate.end)
+        ):
+            if match.start >= ends_by_replacement.get(match.replacement, 0):
+                selected.append(match)
+                ends_by_replacement[match.replacement] = match.end
+        return selected
 
     def locate_literals(self, text: str, given_names: list[DenyMatch]) -> list[DenyMatch]:
         candidates = [
