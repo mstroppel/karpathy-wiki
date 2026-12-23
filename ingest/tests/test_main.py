@@ -254,6 +254,47 @@ class IngestTests(unittest.TestCase):
                 }
             )
 
+    def test_intersecting_middle_name_sequences_fail_configuration(self):
+        people = [
+            {
+                "replacement": "[PERSON_1]",
+                "first_name": "Anna Bea",
+                "middle_names": ["Dora Clara"],
+                "last_name": "Muster",
+            },
+            {
+                "replacement": "[PERSON_2]",
+                "first_name": "Anna",
+                "middle_names": ["Bea Dora", "Clara"],
+                "last_name": "Beispiel",
+            },
+        ]
+        with self.assertRaisesRegex(ValueError, "one literal value has multiple replacements"):
+            TargetedAnonymizer.from_config({"people": people})
+
+        people[1]["middle_names"] = ["Bea Dora", "Dora Clara"]
+        anonymizer = TargetedAnonymizer.from_config({"people": people})
+        self.assertEqual(anonymizer.anonymize("Anna Bea Dora Clara")[0], "[PERSON_1]")
+
+    def test_overlapping_private_values_are_removed_with_a_middle_name_sequence(self):
+        anonymizer = TargetedAnonymizer.from_config(
+            {
+                "people": [
+                    {
+                        "replacement": "[PERSON_1]",
+                        "first_name": "Alex",
+                        "middle_names": ["Marie"],
+                        "last_name": "Muster",
+                    },
+                    {"replacement": "[PERSON_2]", "values": ["Marie Li"]},
+                ]
+            }
+        )
+        source = "Alex Marie Li"
+        self.assertEqual(anonymizer.anonymize(source), ("[PERSON_1]", Counter(PERSON=1)))
+        (match,) = anonymizer.locate(source)
+        self.assertEqual((match.start, match.end), (0, len(source)))
+
     def test_shared_surnames_use_a_generic_standalone_replacement(self):
         anonymizer = TargetedAnonymizer.from_config(
             {

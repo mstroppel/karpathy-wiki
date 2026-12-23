@@ -237,6 +237,7 @@ class ProjectedMatch:
     positions: tuple[int, ...]
     replacement: str
     priority: tuple[int, int]
+    derived_name: bool
 
 
 def redact_html(source: str, anonymizer: TargetedAnonymizer) -> str:
@@ -260,7 +261,9 @@ def redact_html(source: str, anonymizer: TargetedAnonymizer) -> str:
                 )
             )
             if positions:
-                candidates.append(ProjectedMatch(positions, match.replacement, match.priority))
+                candidates.append(
+                    ProjectedMatch(positions, match.replacement, match.priority, match.derived_name)
+                )
     replacements: dict[int, str] = {}
     removed: set[int] = set()
     # Preserve locate()'s configured rule precedence across every view, not
@@ -280,6 +283,18 @@ def redact_html(source: str, anonymizer: TargetedAnonymizer) -> str:
             raise PrivacyValidationError("HTML match touches structural markup")
         replacements[candidate.positions[0]] = candidate.replacement
         removed.update(candidate.positions)
+    derived_positions = {
+        position
+        for candidate in candidates
+        if candidate.derived_name
+        for position in candidate.positions
+    }
+    if any(
+        derived_positions.intersection(candidate.positions)
+        and not removed.issuperset(candidate.positions)
+        for candidate in candidates
+    ):
+        raise PrivacyValidationError("overlapping HTML match is only partly redacted")
     output = "".join(
         replacements.get(position, "") if position in removed else character
         for position, character in enumerate(source)

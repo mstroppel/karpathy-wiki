@@ -10,9 +10,12 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from itertools import combinations
 from pathlib import Path
 from typing import Any
+
+from .name_sequences import GivenNameSequence, name_part
 
 PHONE_CANDIDATE_RE = re.compile(r"(?<!\w)(?:\+|00)?\d(?:[\s()./-]*\d){5,}(?!\w)")
 PLACEHOLDER_RE = re.compile(r"^\[[A-Z][A-Z0-9_]*\]$")
@@ -78,6 +81,7 @@ class GivenNameRule:
     starts: list[tuple[re.Pattern[str], bool]]
     middle_names: list[tuple[re.Pattern[str], int]]
     surnames: list[re.Pattern[str]]
+    sequence: GivenNameSequence
 
     @classmethod
     def compile(
@@ -101,6 +105,12 @@ class GivenNameRule:
                 for key, name in middle_by_lowercase.items()
             ],
             [re.compile(r"\s+" + surname, re.IGNORECASE) for surname in surname_bodies],
+            GivenNameSequence(
+                name_part(first_name),
+                tuple(name_part(name) for name in middle_by_lowercase.values()),
+                tuple(middle_counts[key] for key in middle_by_lowercase),
+                tuple(name_part(surname) for surname in surnames),
+            ),
         )
 
     def spans(self, text: str) -> Iterator[tuple[int, int]]:
@@ -153,6 +163,7 @@ class DenyMatch:
     replacement: str
     category: str
     priority: tuple[int, int]
+    derived_name: bool = False
 
 
 def replace_matches(text: str, matches: list[DenyMatch]) -> str:
@@ -330,12 +341,17 @@ class TargetedAnonymizer:
 
         if not literals and not phone_replacements:
             raise ValueError("at least one redaction value must be configured")
-        for value, replacement in seen_literals.items():
+        for _, replacement, value in literals:
             if any(
                 rule.replacement != replacement and (0, len(value)) in rule.spans(value)
                 for rule in given_name_rules
             ):
                 raise ValueError("one literal value has multiple replacements")
+        if any(
+            left.replacement != right.replacement and left.sequence.overlaps(right.sequence)
+            for left, right in combinations(given_name_rules, 2)
+        ):
+            raise ValueError("one literal value has multiple replacements")
         literal_rules = [
             LiteralRule(
                 category,
@@ -425,7 +441,9 @@ class TargetedAnonymizer:
                         raise PrivacyValidationError("one name matches multiple replacements")
                     continue
                 length = len(" ".join(text[start:end].split()))
-                matches[span] = DenyMatch(start, end, rule.replacement, "PERSON", (-length, index))
+                matches[span] = DenyMatch(
+                    start, end, rule.replacement, "PERSON", (-length, index), derived_name=True
+                )
         return list(matches.values())
 
     def locate_literals(self, text: str, given_names: list[DenyMatch]) -> list[DenyMatch]:
@@ -441,20 +459,26 @@ class TargetedAnonymizer:
             for match in rule.pattern.finditer(text)
         ]
         matches: list[DenyMatch] = []
-        for candidate in sorted(candidates + given_names, key=lambda match: match.priority):
-            if not any(
-                candidate.start < prior.end and prior.start < candidate.end for prior in matches
-            ):
-                matches.append(candidate)
-        return matches
+        group: list[DenyMatch] = []
+        right_edge = 0
+        for candidate in sorted(candidates + given_names, key=lambda match: match.start):
+            if group and candidate.start >= right_edge:
+                matches.extend(resolve_literal_group(group, right_edge))
+                group = []
+            group.append(candidate)
+            right_edge = max(right_edge, candidate.end)
+        if group:
+            matches.extend(resolve_literal_group(group, right_edge))
+        return sorted(matches, key=lambda match: match.priority)
 
     def locate(self, text: str) -> list[DenyMatch]:
         """Return every deny-list match in the coordinates of ``text``.
 
         Longer literal and name rules win over shorter ones, then phone
-        candidates whose canonical form is configured. Callers can project
-        matches onto other views of the text (for example timed transcript
-        segments). Smaller ``priority`` values win when projections overlap.
+        candidates whose canonical form is configured. A group overlapping an
+        expanded name retains coverage of every literal in the group. Callers
+        can project matches onto other views of the text (for example timed
+        transcript segments). Smaller ``priority`` values win on overlap.
         """
         matches = self.locate_literals(text, self.given_name_matches(text))
 
@@ -479,17 +503,30 @@ class TargetedAnonymizer:
         return matches
 
 
+def resolve_literal_group(group: list[DenyMatch], right_edge: int) -> list[DenyMatch]:
+    ranked = sorted(group, key=lambda match: match.priority)
+    if any(match.derived_name for match in group):
+        # A partial overlap must not leave the tail of either private span behind.
+        return [replace(ranked[0], start=group[0].start, end=right_edge, derived_name=True)]
+
+    accepted: list[DenyMatch] = []
+    for candidate in ranked:
+        if not any(
+            candidate.start < prior.end and prior.start < candidate.end for prior in accepted
+        ):
+            accepted.append(candidate)
+    return accepted
+
+
 def literal_pattern(value: str) -> re.Pattern[str]:
     return re.compile(r"(?<!\w)" + literal_body(value) + r"(?!\w)", re.IGNORECASE)
 
 
 def literal_body(value: str) -> str:
-    parts = value.split()
-    pattern = re.escape(parts[0])
-    for previous, part in zip(parts, parts[1:], strict=False):
-        separator = r"\s*" if previous.endswith(",") else r"\s+"
-        pattern += separator + re.escape(part)
-    return pattern
+    return "".join(
+        r"\s*" if symbol is None else r"\s+" if symbol == " " else re.escape(symbol)
+        for symbol in name_part(value)
+    )
 
 
 def first_name_pattern(value: str) -> re.Pattern[str]:

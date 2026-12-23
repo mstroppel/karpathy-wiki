@@ -85,6 +85,23 @@ class HtmlRedactionTests(unittest.TestCase):
             "<p>[KIND]<em></em>!</p>",
         )
 
+    def test_middle_name_sequence_overlap_across_html_views_fails_closed(self):
+        anonymizer = TargetedAnonymizer.from_config(
+            {
+                "people": [
+                    {
+                        "first_name": "Alexander",
+                        "middle_names": ["Maria"],
+                        "last_name": "Muster",
+                        "replacement": "[PERSON_1]",
+                    },
+                    {"values": ["Maria &amp; X"], "replacement": "[PERSON_2]"},
+                ]
+            }
+        )
+        with self.assertRaisesRegex(PrivacyValidationError, "overlapping HTML match"):
+            redact_html("<p>Alexander <em>Maria &amp; X</em></p>", anonymizer)
+
     def test_cross_tag_full_name_wins_over_different_short_placeholder(self):
         anonymizer = TargetedAnonymizer.from_config(
             {
