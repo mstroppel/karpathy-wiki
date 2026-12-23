@@ -33,9 +33,10 @@ See `docs/audio-ingest-concept.md` for the full concept and boundaries.
    ```
 
 Then ask OpenCode to ingest `/knowledge/sources/audio` like any other
-source. Recordings that fail discovery, limits, transcription, or redaction
-never publish; the last successful generation stays active and the failure
-is reported content-free through the health record and retry backoff.
+source. A failed cycle keeps the last successful generation active and
+reports the failure content-free through the health record and retry backoff.
+The [local Mistral duration check](#service-input-limits) skips an overlong
+recording without failing the cycle.
 
 ## Processing options
 
@@ -249,8 +250,9 @@ Actual work advances phases/progress; there is no deadline for the whole backlog
 - `speech_wait` / worker `transcribing`: bounded by `SPEECH_TIMEOUT_SEC` per
   recording. The provider checks dependency liveness at least every 10 seconds
   while waiting; per-recording failure reports fail only their matching request.
-  An input rejection (for example a local or hosted size or duration limit) does
-  not fail Compose health. Operational failures such as backend authentication,
+  An input rejection (for example a size limit) does not fail Compose health.
+  The local Mistral duration skip also allows the rest of the cycle to publish.
+  Operational failures such as backend authentication,
   inability to read required state, and failed result writes do fail health.
   The worker keeps that failure visible through empty polls and cache replays.
   It can still process other queued requests; a fresh transcription that is
@@ -262,8 +264,8 @@ Actual work advances phases/progress; there is no deadline for the whole backlog
 - `failed`: an unsuccessful cycle. A recording-only failure can be ready in this
   phase, even when the rejected recording was the only startup input. The provider
   continues processing intact recordings and can cache their speech results, but
-  a rejected generation leaves the last complete generation active. On the first
-  run it publishes no partial generation. Operational failures remain blocking
+  a failed cycle leaves the last complete generation active. A local Mistral
+  duration skip is not a failed cycle. Operational failures remain blocking
   during retries; a successful cycle for the current inputs clears a durable
   operational failure. A failed `--once` run still exits nonzero.
   `stalled` means a phase exceeded its deadline. A dead process becomes stale

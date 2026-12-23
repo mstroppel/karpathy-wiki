@@ -18,16 +18,18 @@ from karpathy_wiki_ingest_audio.connector import probe, synchronize
 from karpathy_wiki_ingest_audio.speech_client import await_result
 from karpathy_wiki_speech import worker
 from karpathy_wiki_speech.liveness import Liveness, read_healthy, read_live
-from karpathy_wiki_speech.mistral import HostedDurationLimitError, HostedInputLimitError
-from karpathy_wiki_speech.types import DEFAULT_LIMITS, TranscriptionOptions, file_revision
+from karpathy_wiki_speech.mistral import HostedInputLimitError, MistralBackend
+from karpathy_wiki_speech.types import (
+    DEFAULT_LIMITS,
+    DecodedAudio,
+    TranscriptionOptions,
+    file_revision,
+)
 
 
 class SelectiveBackend(worker.FakeBackend):
     def transcribe(self, path, decoded, options):
-        recording = Path(path).read_bytes()
-        if recording == b"synthetic overlong":
-            raise HostedDurationLimitError("synthetic overlong")
-        if recording == b"synthetic rejection":
+        if Path(path).read_bytes() == b"synthetic rejection":
             raise HostedInputLimitError("synthetic rejection")
         return super().transcribe(path, decoded, options)
 
@@ -493,12 +495,30 @@ class StartupTests(unittest.TestCase):
         self.assert_compose_health()
 
     def test_hosted_duration_skip_publishes_other_audio_and_preserves_previous_revision(self):
+        def decode(path, *_):
+            recording = path.read_bytes()
+            duration = 20 if recording == b"synthetic overlong" else 2
+            return DecodedAudio(
+                duration_seconds=duration, input_bytes=len(recording), format_name="wav"
+            )
+
+        payload = {
+            "model": "voxtral-mini-2602",
+            "text": "Test.",
+            "language": "en",
+            "segments": [{"type": "transcription_segment", "text": "Test.", "start": 0, "end": 1}],
+        }
+        transport = Mock(return_value=(200, {}, json.dumps(payload).encode()))
+        decode_audio = patch.object(worker, "decode_for", side_effect=decode)
+        decode_audio.start()
+        self.addCleanup(decode_audio.stop)
+
         self.settings.incoming.mkdir()
         previous = self.settings.incoming / "previous.wav"
         previous.write_bytes(b"synthetic previous")
         status = Liveness(self.settings.speech_root / "worker-health.json")
         self.addCleanup(status.close)
-        backend = SelectiveBackend()
+        backend = MistralBackend(api_key="synthetic", max_duration_seconds=10, transport=transport)
         self.exercise_pipeline(backend, status)
         published = publisher.read_publication(self.settings.sanitized)
         assert published is not None
@@ -521,18 +541,22 @@ class StartupTests(unittest.TestCase):
             self.assertEqual(read_healthy(path)["failed"], 0)
         with closing(StateStore.open(self.state_path)) as store:
             self.assertEqual(self.current_job(store).state, "succeeded")
+        self.assertEqual(transport.call_count, 2)
 
         self.exercise_pipeline(backend, status, once=True)
         unchanged = publisher.read_publication(self.settings.sanitized)
         assert unchanged is not None
         self.assertEqual(unchanged.directory, current.directory)
 
-        with patch.object(worker, "worker_identity", return_value="b" * 64):
-            self.exercise_pipeline(worker.FakeBackend(), status, once=True)
+        raised_limit = MistralBackend(
+            api_key="synthetic", max_duration_seconds=30, transport=transport
+        )
+        self.exercise_pipeline(raised_limit, status, once=True)
         retried = publisher.read_publication(self.settings.sanitized)
         assert retried is not None
         self.assertEqual(len(retried.items), 3)
         self.assertNotIn("overlong_worker", retried.metadata)
+        self.assertEqual(transport.call_count, 3)
 
     def test_worker_once_exits_nonzero_for_a_recording_rejection(self):
         source = self.settings.incoming / "limit.wav"

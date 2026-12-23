@@ -548,6 +548,7 @@ class MistralBackend:
                 "base_url": self._base_url,
                 "timestamp_granularity": TIMESTAMP_GRANULARITY,
                 "diarization": DIARIZATION_MODE,
+                "max_duration_seconds": self._max_duration_seconds,
             },
             "options": describe_options(options),
         }
