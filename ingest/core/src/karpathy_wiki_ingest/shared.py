@@ -401,7 +401,7 @@ class TargetedAnonymizer:
         output = text
         given_names = self.given_name_matches(text)
         if given_names:
-            matches = self.locate_literals(text, given_names)
+            matches = self.resolve_matches(text, [*given_names, *self.phone_matches(text)])
             output = replace_matches(text, matches)
             counts.update(match.category for match in matches)
         else:
@@ -465,7 +465,7 @@ class TargetedAnonymizer:
                 )
         return selected
 
-    def locate_literals(self, text: str, given_names: list[DenyMatch]) -> list[DenyMatch]:
+    def resolve_matches(self, text: str, additional_matches: list[DenyMatch]) -> list[DenyMatch]:
         candidates = [
             DenyMatch(
                 match.start(),
@@ -480,46 +480,40 @@ class TargetedAnonymizer:
         matches: list[DenyMatch] = []
         group: list[DenyMatch] = []
         right_edge = 0
-        for candidate in sorted(candidates + given_names, key=lambda match: match.start):
+        for candidate in sorted(candidates + additional_matches, key=lambda match: match.start):
             if group and candidate.start >= right_edge:
-                matches.extend(resolve_literal_group(text, group, right_edge))
+                matches.extend(resolve_match_group(text, group, right_edge))
                 group = []
             group.append(candidate)
             right_edge = max(right_edge, candidate.end)
         if group:
-            matches.extend(resolve_literal_group(text, group, right_edge))
+            matches.extend(resolve_match_group(text, group, right_edge))
         return sorted(matches, key=lambda match: match.priority)
+
+    def phone_matches(self, text: str) -> Iterator[DenyMatch]:
+        for match in PHONE_CANDIDATE_RE.finditer(text):
+            replacement = self.phone_replacements.get(canonical_phone(match.group()))
+            if replacement is not None:
+                yield DenyMatch(
+                    start=match.start(),
+                    end=match.end(),
+                    replacement=replacement,
+                    category="PHONE",
+                    priority=(0, 0),
+                )
 
     def locate(self, text: str) -> list[DenyMatch]:
         """Return every deny-list match in the coordinates of ``text``.
 
         Longer literal and name rules win over shorter ones, then phone
         candidates whose canonical form is configured. A group overlapping an
-        expanded name retains coverage of every literal in the group. Callers
+        expanded name retains coverage of every match in the group. Callers
         can project matches onto other views of the text (for example timed
         transcript segments). Smaller ``priority`` values win on overlap.
         """
-        matches = self.locate_literals(text, self.given_name_matches(text))
-
-        def phone_match(match: re.Match[str]) -> DenyMatch | None:
-            replacement = self.phone_replacements.get(canonical_phone(match.group()))
-            if replacement is None:
-                return None
-            return DenyMatch(
-                start=match.start(),
-                end=match.end(),
-                replacement=replacement,
-                category="PHONE",
-                priority=(0, 0),
-            )
-
-        for match in PHONE_CANDIDATE_RE.finditer(text):
-            candidate = phone_match(match)
-            if candidate is not None and not any(
-                candidate.start < prior.end and prior.start < candidate.end for prior in matches
-            ):
-                matches.append(candidate)
-        return matches
+        return self.resolve_matches(
+            text, [*self.given_name_matches(text), *self.phone_matches(text)]
+        )
 
 
 def is_name_separator(character: str) -> bool:
@@ -534,7 +528,7 @@ def covers_name_text(text: str, spans: list[DenyMatch], start: int, end: int) ->
     return all(map(is_name_separator, text[start:end]))
 
 
-def resolve_literal_group(text: str, group: list[DenyMatch], right_edge: int) -> list[DenyMatch]:
+def resolve_match_group(text: str, group: list[DenyMatch], right_edge: int) -> list[DenyMatch]:
     ranked = sorted(
         (match for match in group if not match.coverage_only), key=lambda match: match.priority
     )

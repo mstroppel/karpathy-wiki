@@ -373,6 +373,25 @@ class IngestTests(unittest.TestCase):
         (match,) = anonymizer.locate(source)
         self.assertEqual((match.start, match.end), (0, len(source)))
 
+    def test_phone_overlap_does_not_expose_the_rest_of_the_number(self):
+        anonymizer = TargetedAnonymizer.from_config(
+            {
+                "people": [
+                    {
+                        "replacement": "[PERSON_1]",
+                        "first_name": "Alex",
+                        "middle_names": ["123"],
+                        "last_name": "Muster",
+                    }
+                ],
+                "phones": [{"replacement": "[PHONE]", "values": ["123 4567"]}],
+            }
+        )
+        source = "Alex 123 4567"
+        self.assertEqual(anonymizer.anonymize(source), ("[PERSON_1]", Counter(PERSON=1)))
+        (match,) = anonymizer.locate(source)
+        self.assertEqual((match.start, match.end), (0, len(source)))
+
     def test_short_name_between_two_full_mentions_does_not_merge_them(self):
         anonymizer = TargetedAnonymizer.from_config(
             {
