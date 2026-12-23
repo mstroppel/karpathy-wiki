@@ -18,7 +18,11 @@ from karpathy_wiki_ingest_audio.connector import probe, synchronize
 from karpathy_wiki_ingest_audio.speech_client import await_result
 from karpathy_wiki_speech import worker
 from karpathy_wiki_speech.liveness import Liveness, read_healthy, read_live
-from karpathy_wiki_speech.mistral import HostedInputLimitError, MistralBackend
+from karpathy_wiki_speech.mistral import (
+    HostedDurationLimitError,
+    HostedInputLimitError,
+    MistralBackend,
+)
 from karpathy_wiki_speech.types import (
     DEFAULT_LIMITS,
     DecodedAudio,
@@ -29,7 +33,10 @@ from karpathy_wiki_speech.types import (
 
 class SelectiveBackend(worker.FakeBackend):
     def transcribe(self, path, decoded, options):
-        if Path(path).read_bytes() == b"synthetic rejection":
+        recording = Path(path).read_bytes()
+        if recording == b"synthetic overlong":
+            raise HostedDurationLimitError("synthetic overlong")
+        if recording == b"synthetic rejection":
             raise HostedInputLimitError("synthetic rejection")
         return super().transcribe(path, decoded, options)
 
@@ -557,6 +564,22 @@ class StartupTests(unittest.TestCase):
         self.assertEqual(len(retried.items), 3)
         self.assertNotIn("overlong_worker", retried.metadata)
         self.assertEqual(transport.call_count, 3)
+
+    def test_skipped_recording_does_not_collide_with_a_published_transcript_path(self):
+        self.settings.redactions.write_text(
+            '{"people":[{"values":["Alice","Bob"],"replacement":"[PERSON]"}]}'
+        )
+        self.settings.incoming.mkdir()
+        (self.settings.incoming / "Alice.wav").write_bytes(b"synthetic accepted")
+        (self.settings.incoming / "Bob.wav").write_bytes(b"synthetic overlong")
+        status = Liveness(self.settings.speech_root / "worker-health.json")
+        self.addCleanup(status.close)
+        self.exercise_pipeline(SelectiveBackend(), status, once=True)
+        published = publisher.read_publication(self.settings.sanitized)
+        assert published is not None
+        self.assertEqual(len(published.items), 1)
+        self.assertFalse(list(self.settings.quarantine.glob("*.error")))
+        self.assertEqual(read_healthy(self.settings.health_path)["failed"], 0)
 
     def test_worker_once_exits_nonzero_for_a_recording_rejection(self):
         source = self.settings.incoming / "limit.wav"

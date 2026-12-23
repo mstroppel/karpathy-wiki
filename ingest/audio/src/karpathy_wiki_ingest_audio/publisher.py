@@ -410,10 +410,6 @@ def sanitize_into_generation(
             safe_title, _ = anonymizer.anonymize(title_of(work.relative))
             safe_origin, _ = anonymizer.anonymize(work.relative)
             target = staging / transcript_path_of(safe_origin)
-            # Redaction can collapse distinct names. Never overwrite another
-            # recording or publish a generation with ambiguous source paths.
-            if target.exists():
-                raise ValueError("redacted transcript path collision")
             stage = "speech"
             prior = previous.items.get(work.source_id) if previous is not None else None
             prior_document = None
@@ -454,6 +450,10 @@ def sanitize_into_generation(
                             "published audio revision is unavailable"
                         ) from error
                     result = accepted
+            # A skipped recording without a transcript has no output to collide.
+            if target.exists():
+                stage = "metadata_redaction"
+                raise ValueError("redacted transcript path collision")
             if result.cache_identity is None:
                 raise PublishedSpeechUnavailable("speech result has no verified reference")
             if status is not None:
