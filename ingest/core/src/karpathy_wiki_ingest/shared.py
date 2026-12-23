@@ -8,7 +8,7 @@ import re
 import tempfile
 import time
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,11 +16,13 @@ from typing import Any
 
 PHONE_CANDIDATE_RE = re.compile(r"(?<!\w)(?:\+|00)?\d(?:[\s()./-]*\d){5,}(?!\w)")
 PLACEHOLDER_RE = re.compile(r"^\[[A-Z][A-Z0-9_]*\]$")
+NAME_END_RE = re.compile(r"(?![^\W_]|_(?=\w))")
+NAME_EMPHASIS_END_RE = re.compile(r"(?:_{1,2}(?!\w))?(?![^\W_]|_(?=\w))")
 
 # Bump when a change alters which content is redacted or how it is transformed.
 # The fingerprint invalidates previously published sanitized output on the next
 # ingest cycle without requiring users to edit their redaction configuration.
-REDACTION_ALGORITHM_VERSION = 3
+REDACTION_ALGORITHM_VERSION = 4
 
 
 class PrivacyValidationError(ValueError):
@@ -67,6 +69,79 @@ class LiteralRule:
     category: str
     replacement: str
     pattern: re.Pattern[str]
+    length: int
+
+
+@dataclass(frozen=True)
+class GivenNameRule:
+    replacement: str
+    starts: list[tuple[re.Pattern[str], bool]]
+    middle_names: list[tuple[re.Pattern[str], int]]
+    surnames: list[re.Pattern[str]]
+
+    @classmethod
+    def compile(
+        cls, replacement: str, first_name: str, middle_names: list[str], surnames: list[str]
+    ) -> GivenNameRule:
+        first = literal_body(first_name)
+        surname_bodies = [literal_body(surname) for surname in surnames]
+        middle_by_lowercase = {name.lower(): name for name in middle_names}
+        middle_counts = Counter(name.lower() for name in middle_names)
+        prefixes = [(first, False)]
+        for surname in surname_bodies:
+            prefixes.append((surname + r"(?:,\s*|\s+)" + first, True))
+        return cls(
+            replacement,
+            [
+                (re.compile(r"(?<!\w)(?=(_{1,2})?(" + prefix + r"))", re.IGNORECASE), prefixed)
+                for prefix, prefixed in prefixes
+            ],
+            [
+                (re.compile(r"\s+" + literal_body(name), re.IGNORECASE), middle_counts[key])
+                for key, name in middle_by_lowercase.items()
+            ],
+            [re.compile(r"\s+" + surname, re.IGNORECASE) for surname in surname_bodies],
+        )
+
+    def spans(self, text: str) -> Iterator[tuple[int, int]]:
+        initial_remaining = tuple(count for _, count in self.middle_names)
+        for pattern, prefixed in self.starts:
+            for start_match in pattern.finditer(text):
+                start = start_match.start()
+                first_end = start_match.end(2)
+                end_boundary = NAME_EMPHASIS_END_RE if start_match.group(1) else NAME_END_RE
+                pending = [(first_end, initial_remaining)]
+                seen = set(pending)
+                ends: set[int] = set()
+                # Follow only name parts present in the input, keeping their configured
+                # multiplicities. Multi-word parts can share a prefix, so try both.
+                while pending:
+                    position, remaining = pending.pop()
+                    if position != first_end:
+                        boundary = end_boundary.match(text, position)
+                        if boundary:
+                            ends.add(boundary.end())
+                        if not prefixed:
+                            for surname in self.surnames:
+                                match = surname.match(text, position)
+                                if match:
+                                    boundary = end_boundary.match(text, match.end())
+                                    if boundary:
+                                        ends.add(boundary.end())
+                    for index, (middle_name, _) in enumerate(self.middle_names):
+                        if not remaining[index]:
+                            continue
+                        match = middle_name.match(text, position)
+                        if match:
+                            next_remaining = (
+                                remaining[:index] + (remaining[index] - 1,) + remaining[index + 1 :]
+                            )
+                            state = (match.end(), next_remaining)
+                            if state not in seen:
+                                seen.add(state)
+                                pending.append(state)
+                for end in sorted(ends, reverse=True):
+                    yield start, end
 
 
 @dataclass(frozen=True)
@@ -77,7 +152,7 @@ class DenyMatch:
     end: int
     replacement: str
     category: str
-    priority: int
+    priority: tuple[int, int]
 
 
 def replace_matches(text: str, matches: list[DenyMatch]) -> str:
@@ -106,11 +181,13 @@ class TargetedAnonymizer:
         literal_rules: list[LiteralRule],
         phone_replacements: dict[str, str],
         person_name_patterns: list[re.Pattern[str]],
+        given_name_rules: list[GivenNameRule],
         fingerprint: str,
     ) -> None:
         self.literal_rules = literal_rules
         self.phone_replacements = phone_replacements
         self.person_name_patterns = person_name_patterns
+        self.given_name_rules = given_name_rules
         self.fingerprint = fingerprint
 
     @classmethod
@@ -136,6 +213,7 @@ class TargetedAnonymizer:
         structured_first_names: set[str] = set()
         structured_last_names: set[str] = set()
         standalone_surnames: dict[str, tuple[str, str]] = {}
+        given_name_rules: list[GivenNameRule] = []
 
         def add_literal(category: str, replacement: str, value: str) -> None:
             normalized = " ".join(value.lower().split())
@@ -208,6 +286,10 @@ class TargetedAnonymizer:
                     last_names = [last_name]
                     if "previous_last_name" in entry:
                         last_names.append(required_entry_text(entry, "previous_last_name", section))
+                    if middle_names:
+                        given_name_rules.append(
+                            GivenNameRule.compile(replacement, first_name, middle_names, last_names)
+                        )
                     person_names.update(
                         (*first_name_variants(first_name), *last_names, *middle_names)
                     )
@@ -248,6 +330,12 @@ class TargetedAnonymizer:
 
         if not literals and not phone_replacements:
             raise ValueError("at least one redaction value must be configured")
+        for value, replacement in seen_literals.items():
+            if any(
+                rule.replacement != replacement and (0, len(value)) in rule.spans(value)
+                for rule in given_name_rules
+            ):
+                raise ValueError("one literal value has multiple replacements")
         literal_rules = [
             LiteralRule(
                 category,
@@ -257,6 +345,7 @@ class TargetedAnonymizer:
                 else surname_pattern(value)
                 if value in structured_last_names
                 else literal_pattern(value),
+                len(value),
             )
             for category, replacement, value in sorted(
                 literals, key=lambda item: len(item[2]), reverse=True
@@ -283,16 +372,23 @@ class TargetedAnonymizer:
             literal_rules,
             phone_replacements,
             person_name_patterns,
+            given_name_rules,
             hashlib.sha256(encoded).hexdigest(),
         )
 
     def anonymize(self, text: str) -> tuple[str, Counter[str]]:
         counts: Counter[str] = Counter()
         output = text
-        for rule in self.literal_rules:
-            output, replacements = rule.pattern.subn(rule.replacement, output)
-            if replacements:
-                counts[rule.category] += replacements
+        given_names = self.given_name_matches(text)
+        if given_names:
+            matches = self.locate_literals(text, given_names)
+            output = replace_matches(text, matches)
+            counts.update(match.category for match in matches)
+        else:
+            for rule in self.literal_rules:
+                output, replacements = rule.pattern.subn(rule.replacement, output)
+                if replacements:
+                    counts[rule.category] += replacements
 
         def replace_phone(match: re.Match[str]) -> str:
             replacement = self.phone_replacements.get(canonical_phone(match.group()))
@@ -302,7 +398,9 @@ class TargetedAnonymizer:
             return replacement
 
         output = PHONE_CANDIDATE_RE.sub(replace_phone, output)
-        if any(rule.pattern.search(output) for rule in self.literal_rules):
+        if any(rule.pattern.search(output) for rule in self.literal_rules) or any(
+            next(rule.spans(output), None) is not None for rule in self.given_name_rules
+        ):
             raise PrivacyValidationError("configured literal remains after redaction")
         if any(
             canonical_phone(match.group()) in self.phone_replacements
@@ -312,39 +410,53 @@ class TargetedAnonymizer:
         return output, counts
 
     def contains_person_name(self, text: str) -> bool:
-        return any(pattern.search(text) for pattern in self.person_name_patterns)
+        return any(pattern.search(text) for pattern in self.person_name_patterns) or any(
+            next(rule.spans(text), None) is not None for rule in self.given_name_rules
+        )
+
+    def given_name_matches(self, text: str) -> list[DenyMatch]:
+        matches: dict[tuple[int, int], DenyMatch] = {}
+        for index, rule in enumerate(self.given_name_rules, start=len(self.literal_rules)):
+            for start, end in rule.spans(text):
+                span = (start, end)
+                previous = matches.get(span)
+                if previous is not None:
+                    if previous.replacement != rule.replacement:
+                        raise PrivacyValidationError("one name matches multiple replacements")
+                    continue
+                length = len(" ".join(text[start:end].split()))
+                matches[span] = DenyMatch(start, end, rule.replacement, "PERSON", (-length, index))
+        return list(matches.values())
+
+    def locate_literals(self, text: str, given_names: list[DenyMatch]) -> list[DenyMatch]:
+        candidates = [
+            DenyMatch(
+                match.start(),
+                match.end(),
+                rule.replacement,
+                rule.category,
+                (-rule.length, index),
+            )
+            for index, rule in enumerate(self.literal_rules)
+            for match in rule.pattern.finditer(text)
+        ]
+        matches: list[DenyMatch] = []
+        for candidate in sorted(candidates + given_names, key=lambda match: match.priority):
+            if not any(
+                candidate.start < prior.end and prior.start < candidate.end for prior in matches
+            ):
+                matches.append(candidate)
+        return matches
 
     def locate(self, text: str) -> list[DenyMatch]:
         """Return every deny-list match in the coordinates of ``text``.
 
-        The match set is the same the ``anonymize()`` replacement pass uses:
-        literal rules in configured order, then phone candidates whose
-        canonical form is configured. Regex alternations are scanned
-        left-to-right, so overlapping literal rules resolve like ``re.sub``
-        does (longest names first by construction). Callers project these
-        original-coordinate matches onto other views of the same text (for
-        example timed transcript segments joined into one continuous string)
-        and derive their own replacements. Earlier rules take precedence:
-        candidates overlapping an accepted span are discarded.
-        ``priority`` carries this rule order for callers resolving overlapping
-        matches projected from multiple views; smaller values take precedence.
+        Longer literal and name rules win over shorter ones, then phone
+        candidates whose canonical form is configured. Callers can project
+        matches onto other views of the text (for example timed transcript
+        segments). Smaller ``priority`` values win when projections overlap.
         """
-        matches: list[DenyMatch] = []
-        for priority, rule in enumerate(self.literal_rules):
-            for match in rule.pattern.finditer(text):
-                if any(
-                    match.start() < prior.end and prior.start < match.end() for prior in matches
-                ):
-                    continue
-                matches.append(
-                    DenyMatch(
-                        start=match.start(),
-                        end=match.end(),
-                        replacement=rule.replacement,
-                        category=rule.category,
-                        priority=priority,
-                    )
-                )
+        matches = self.locate_literals(text, self.given_name_matches(text))
 
         def phone_match(match: re.Match[str]) -> DenyMatch | None:
             replacement = self.phone_replacements.get(canonical_phone(match.group()))
@@ -355,7 +467,7 @@ class TargetedAnonymizer:
                 end=match.end(),
                 replacement=replacement,
                 category="PHONE",
-                priority=len(self.literal_rules),
+                priority=(0, 0),
             )
 
         for match in PHONE_CANDIDATE_RE.finditer(text):
@@ -368,12 +480,16 @@ class TargetedAnonymizer:
 
 
 def literal_pattern(value: str) -> re.Pattern[str]:
+    return re.compile(r"(?<!\w)" + literal_body(value) + r"(?!\w)", re.IGNORECASE)
+
+
+def literal_body(value: str) -> str:
     parts = value.split()
     pattern = re.escape(parts[0])
     for previous, part in zip(parts, parts[1:], strict=False):
         separator = r"\s*" if previous.endswith(",") else r"\s+"
         pattern += separator + re.escape(part)
-    return re.compile(r"(?<!\w)" + pattern + r"(?!\w)", re.IGNORECASE)
+    return pattern
 
 
 def first_name_pattern(value: str) -> re.Pattern[str]:

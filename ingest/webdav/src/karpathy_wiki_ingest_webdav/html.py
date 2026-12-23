@@ -236,7 +236,7 @@ def matching_views(source: str) -> tuple[SourceViews, list[tuple[str, list[tuple
 class ProjectedMatch:
     positions: tuple[int, ...]
     replacement: str
-    priority: int
+    priority: tuple[int, int]
 
 
 def redact_html(source: str, anonymizer: TargetedAnonymizer) -> str:
