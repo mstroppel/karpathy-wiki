@@ -84,6 +84,13 @@ class HtmlRedactionTests(unittest.TestCase):
             redact_html("<p>Vorname <em>Drittname</em> Zweitname!</p>", anonymizer),
             "<p>[KIND]<em></em>!</p>",
         )
+        self.assertEqual(
+            redact_html(
+                "<p><em>Vorname Drittname</em> Nachname Vorname <b>Drittname Nachname</b></p>",
+                anonymizer,
+            ),
+            "<p><em>[KIND]</em> [KIND]<b></b></p>",
+        )
 
     def test_middle_name_sequence_overlap_across_html_views_fails_closed(self):
         anonymizer = TargetedAnonymizer.from_config(

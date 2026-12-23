@@ -12,7 +12,11 @@ from dataclasses import dataclass
 from html.entities import html5
 from html.parser import HTMLParser
 
-from karpathy_wiki_ingest.shared import PrivacyValidationError, TargetedAnonymizer
+from karpathy_wiki_ingest.shared import (
+    PrivacyValidationError,
+    TargetedAnonymizer,
+    is_name_separator,
+)
 
 ENTITY = re.compile(r"&(?:#[0-9]+;?|#[xX][0-9a-fA-F]+;?|[^\t\n\f <&#;]{1,32};?)")
 ATTRIBUTE = re.compile(r"""[^\s/=>]+(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?""")
@@ -291,7 +295,10 @@ def redact_html(source: str, anonymizer: TargetedAnonymizer) -> str:
     }
     if any(
         derived_positions.intersection(candidate.positions)
-        and not removed.issuperset(candidate.positions)
+        and any(
+            position not in removed and not is_name_separator(source[position])
+            for position in candidate.positions
+        )
         for candidate in candidates
     ):
         raise PrivacyValidationError("overlapping HTML match is only partly redacted")

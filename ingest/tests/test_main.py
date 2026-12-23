@@ -253,6 +253,24 @@ class IngestTests(unittest.TestCase):
             [(match.start, match.end) for match in anonymizer.locate(source)], [(0, 9), (10, 14)]
         )
 
+    def test_competing_parses_of_the_same_name_preserve_private_tail_coverage(self):
+        anonymizer = TargetedAnonymizer.from_config(
+            {
+                "people": [
+                    {
+                        "replacement": "[KIND]",
+                        "first_name": "Alex Alex",
+                        "middle_names": ["Alex", "Zoe"],
+                        "last_name": "Muster",
+                    }
+                ]
+            }
+        )
+        source = "Alex Alex Alex Alex Zoe"
+        self.assertEqual(anonymizer.anonymize(source), ("[KIND]", Counter(PERSON=1)))
+        (match,) = anonymizer.locate(source)
+        self.assertEqual((match.start, match.end), (0, len(source)))
+
     def test_middle_name_sequence_conflicting_with_alias_fails_configuration(self):
         with self.assertRaisesRegex(ValueError, "one literal value has multiple replacements"):
             TargetedAnonymizer.from_config(
@@ -330,6 +348,55 @@ class IngestTests(unittest.TestCase):
         self.assertEqual(anonymizer.anonymize(source), ("[PERSON_1]", Counter(PERSON=1)))
         (match,) = anonymizer.locate(source)
         self.assertEqual((match.start, match.end), (0, len(source)))
+
+    def test_overlapping_people_can_share_a_replacement_without_losing_coverage(self):
+        anonymizer = TargetedAnonymizer.from_config(
+            {
+                "people": [
+                    {
+                        "replacement": "[PERSON_1]",
+                        "first_name": "Alex",
+                        "middle_names": ["Marie"],
+                        "last_name": "Muster",
+                    },
+                    {
+                        "replacement": "[PERSON_1]",
+                        "first_name": "Marie",
+                        "middle_names": ["Zoe"],
+                        "last_name": "Beispiel",
+                    },
+                ]
+            }
+        )
+        source = "Alex Marie Zoe"
+        self.assertEqual(anonymizer.anonymize(source), ("[PERSON_1]", Counter(PERSON=1)))
+        (match,) = anonymizer.locate(source)
+        self.assertEqual((match.start, match.end), (0, len(source)))
+
+    def test_short_name_between_two_full_mentions_does_not_merge_them(self):
+        anonymizer = TargetedAnonymizer.from_config(
+            {
+                "people": [
+                    {
+                        "replacement": "[KIND]",
+                        "first_name": "Alex",
+                        "middle_names": ["Marie"],
+                        "last_name": "Muster",
+                    }
+                ]
+            }
+        )
+        name = "Alex Marie Muster"
+        for separator in (" ", ", ", ","):
+            with self.subTest(separator=separator):
+                source = f"{name}{separator}{name}"
+                self.assertEqual(
+                    anonymizer.anonymize(source), (f"[KIND]{separator}[KIND]", Counter(PERSON=2))
+                )
+                self.assertEqual(
+                    [(match.start, match.end) for match in anonymizer.locate(source)],
+                    [(0, len(name)), (len(name) + len(separator), len(source))],
+                )
 
     def test_shared_surnames_use_a_generic_standalone_replacement(self):
         anonymizer = TargetedAnonymizer.from_config(

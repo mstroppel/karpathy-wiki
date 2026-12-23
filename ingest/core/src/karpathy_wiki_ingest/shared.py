@@ -7,6 +7,7 @@ import os
 import re
 import tempfile
 import time
+from bisect import bisect_left
 from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, nullcontext
@@ -164,6 +165,7 @@ class DenyMatch:
     category: str
     priority: tuple[int, int]
     derived_name: bool = False
+    coverage_only: bool = False
 
 
 def replace_matches(text: str, matches: list[DenyMatch]) -> str:
@@ -433,30 +435,34 @@ class TargetedAnonymizer:
         )
 
     def given_name_matches(self, text: str) -> list[DenyMatch]:
-        matches: dict[tuple[int, int], DenyMatch] = {}
-        for index, rule in enumerate(self.given_name_rules, start=len(self.literal_rules)):
-            for start, end in rule.spans(text):
-                span = (start, end)
-                previous = matches.get(span)
-                if previous is not None:
-                    if previous.replacement != rule.replacement:
-                        raise PrivacyValidationError("one name matches multiple replacements")
-                    continue
-                length = len(" ".join(text[start:end].split()))
-                matches[span] = DenyMatch(
-                    start, end, rule.replacement, "PERSON", (-length, index), derived_name=True
-                )
-        # A first name inside an already matched name can also begin a second
-        # parse of that same person's remaining names. Keep the leftmost
-        # complete match; otherwise overlap coverage would consume too many.
+        replacements_by_span: dict[tuple[int, int], str] = {}
         selected: list[DenyMatch] = []
-        ends_by_replacement: dict[str, int] = {}
-        for match in sorted(
-            matches.values(), key=lambda candidate: (candidate.start, -candidate.end)
-        ):
-            if match.start >= ends_by_replacement.get(match.replacement, 0):
-                selected.append(match)
-                ends_by_replacement[match.replacement] = match.end
+        # At equal length, prefer a parsed name over a fixed literal that may
+        # be another ordering of the same words across two full mentions.
+        for index, rule in enumerate(self.given_name_rules, start=-len(self.given_name_rules)):
+            # Keep the leftmost complete parse per rule, and use competing
+            # parses only to check that no private tail remains unredacted.
+            covered_until = 0
+            spans = sorted(set(rule.spans(text)), key=lambda span: (span[0], -span[1]))
+            for start, end in spans:
+                previous = replacements_by_span.setdefault((start, end), rule.replacement)
+                if previous != rule.replacement:
+                    raise PrivacyValidationError("one name matches multiple replacements")
+                coverage_only = start < covered_until
+                if not coverage_only:
+                    covered_until = end
+                length = len(" ".join(text[start:end].split()))
+                selected.append(
+                    DenyMatch(
+                        start,
+                        end,
+                        rule.replacement,
+                        "PERSON",
+                        (-length, index),
+                        derived_name=True,
+                        coverage_only=coverage_only,
+                    )
+                )
         return selected
 
     def locate_literals(self, text: str, given_names: list[DenyMatch]) -> list[DenyMatch]:
@@ -476,12 +482,12 @@ class TargetedAnonymizer:
         right_edge = 0
         for candidate in sorted(candidates + given_names, key=lambda match: match.start):
             if group and candidate.start >= right_edge:
-                matches.extend(resolve_literal_group(group, right_edge))
+                matches.extend(resolve_literal_group(text, group, right_edge))
                 group = []
             group.append(candidate)
             right_edge = max(right_edge, candidate.end)
         if group:
-            matches.extend(resolve_literal_group(group, right_edge))
+            matches.extend(resolve_literal_group(text, group, right_edge))
         return sorted(matches, key=lambda match: match.priority)
 
     def locate(self, text: str) -> list[DenyMatch]:
@@ -516,18 +522,49 @@ class TargetedAnonymizer:
         return matches
 
 
-def resolve_literal_group(group: list[DenyMatch], right_edge: int) -> list[DenyMatch]:
-    ranked = sorted(group, key=lambda match: match.priority)
-    if any(match.derived_name for match in group):
-        # A partial overlap must not leave the tail of either private span behind.
-        return [replace(ranked[0], start=group[0].start, end=right_edge, derived_name=True)]
+def is_name_separator(character: str) -> bool:
+    return character.isspace() or character == ","
+
+
+def covers_name_text(text: str, spans: list[DenyMatch], start: int, end: int) -> bool:
+    for span in spans:
+        if span.start < start or not all(map(is_name_separator, text[start : span.start])):
+            return False
+        start = span.end
+    return all(map(is_name_separator, text[start:end]))
+
+
+def resolve_literal_group(text: str, group: list[DenyMatch], right_edge: int) -> list[DenyMatch]:
+    ranked = sorted(
+        (match for match in group if not match.coverage_only), key=lambda match: match.priority
+    )
+    parsed = [match for match in group if match.derived_name and not match.coverage_only]
+    left_edge = group[0].start
+    if (
+        len(parsed) > 1
+        and all(match.replacement == parsed[0].replacement for match in group)
+        and covers_name_text(text, parsed, left_edge, right_edge)
+    ):
+        # A reversed name can bridge two complete mentions, and can even be
+        # longer than either one because it includes the separating comma.
+        return parsed
 
     accepted: list[DenyMatch] = []
     for candidate in ranked:
-        if not any(
-            candidate.start < prior.end and prior.start < candidate.end for prior in accepted
-        ):
-            accepted.append(candidate)
+        index = bisect_left(accepted, candidate.start, key=lambda match: match.start)
+        if index > 0 and candidate.start < accepted[index - 1].end:
+            continue
+        if index < len(accepted) and accepted[index].start < candidate.end:
+            continue
+        accepted.insert(index, candidate)
+
+    if parsed:
+        # A shorter match may bridge two complete mentions with only separators
+        # left between them. Merge only when private text would remain exposed.
+        if covers_name_text(text, accepted, left_edge, right_edge):
+            return [replace(match, derived_name=True) for match in accepted]
+        return [replace(ranked[0], start=left_edge, end=right_edge, derived_name=True)]
+
     return accepted
 
 
