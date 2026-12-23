@@ -121,6 +121,10 @@ class HostedInputLimitError(LimitExceededError):
     """The recording violates a hosted-service input limit."""
 
 
+class HostedDurationLimitError(HostedInputLimitError):
+    """The recording is too long to send to the hosted service."""
+
+
 class TimestampLanguageConflictError(ValueError):
     """Explicit language and timed segments cannot be combined on the service."""
 
@@ -544,6 +548,7 @@ class MistralBackend:
                 "base_url": self._base_url,
                 "timestamp_granularity": TIMESTAMP_GRANULARITY,
                 "diarization": DIARIZATION_MODE,
+                "max_duration_seconds": self._max_duration_seconds,
             },
             "options": describe_options(options),
         }
@@ -584,7 +589,9 @@ class MistralBackend:
         if decoded.input_bytes > self._max_bytes:
             raise HostedInputLimitError("the recording exceeds the hosted service size limit")
         if decoded.duration_seconds > self._max_duration_seconds:
-            raise HostedInputLimitError("the recording exceeds the hosted service duration limit")
+            raise HostedDurationLimitError(
+                "the recording exceeds the hosted service duration limit"
+            )
 
 
 def _int_env(name: str, default: int) -> int:

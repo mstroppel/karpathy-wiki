@@ -32,6 +32,7 @@ from karpathy_wiki_speech.mistral import (
     DiarizationUnavailableError,
     HostedAuthenticationError,
     HostedConnectionError,
+    HostedDurationLimitError,
     HostedInputLimitError,
     HostedRateLimitError,
     HostedRequestError,
@@ -484,9 +485,10 @@ class LimitTests(RecordingCase):
         self.assertEqual(self.transport.calls, [], "the recording must be rejected before upload")
 
     def test_hosted_duration_limit_is_enforced(self):
-        self.assert_rejected(
-            make_backend(self.transport, self.sleeps), decoded(duration_seconds=61 * 60)
-        )
+        backend = make_backend(self.transport, self.sleeps)
+        with self.assertRaises(HostedDurationLimitError):
+            self.transcribe(backend, audio=decoded(duration_seconds=3660))
+        self.assertEqual(self.transport.calls, [])
 
     def test_hosted_size_limit_is_enforced(self):
         self.assert_rejected(

@@ -28,7 +28,7 @@ from karpathy_wiki_speech.cache import (
     request_path,
 )
 from karpathy_wiki_speech.liveness import read_live
-from karpathy_wiki_speech.mistral import HostedInputLimitError
+from karpathy_wiki_speech.mistral import HostedDurationLimitError, HostedInputLimitError
 from karpathy_wiki_speech.types import (
     LimitExceededError,
     TranscriptionOptions,
@@ -260,6 +260,10 @@ def await_result(
 
 class SpeechProcessingError(ValueError):
     """A content-free worker failure; the message names the error type only."""
+
+    @property
+    def hosted_duration_exceeded(self) -> bool:
+        return str(self) == f"speech:processing:{HostedDurationLimitError.__name__}"
 
     @property
     def recording_rejected(self) -> bool:
