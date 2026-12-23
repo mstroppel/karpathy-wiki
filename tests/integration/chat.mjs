@@ -1,6 +1,7 @@
 // Transport/discovery only: never prompts a model or submits wiki answers.
 import assert from 'node:assert/strict'
 import { readFile, writeFile } from 'node:fs/promises'
+import { setTimeout as delay } from 'node:timers/promises'
 
 const origin = 'http://127.0.0.1:3000'
 const directory = '/knowledge/wiki'
@@ -77,19 +78,22 @@ const missingReport = new URLSearchParams({
 })
 assert.equal((await request(`/api/fs/read?${missingReport}`)).status, 404)
 
-// OpenChamber 2.2 scopes discovery through the per-request directory header;
-// there is no separate mutable directory-selection endpoint.
-const commands = await json('/api/command')
+// A cold OpenCode location can return only built-in commands while loading its
+// configuration. Wait for the wiki catalog through the same authenticated UI API.
+const commandNames = ['ingest-new', 'lint', 'analysis', 'analysis-save', 'gap-review']
+const discoveryDeadline = Date.now() + 30000
+let missingCommands
+do {
+  const commands = await json('/api/command')
+  missingCommands = commandNames.filter((name) => !commands.some((entry) => entry.name === name))
+  if (missingCommands.length > 0) await delay(250)
+} while (missingCommands.length > 0 && Date.now() < discoveryDeadline)
+assert.equal(missingCommands.length, 0, `Missing commands: ${missingCommands.join(', ')}`)
+
 const agents = await json('/api/agent')
 const skills = await json('/api/skill')
 const skillPanel = await json(`/api/config/skills?directory=${encodeURIComponent(directory)}`)
 assert.notEqual(skillPanel.openCodeSkillsUnavailable, true, 'UI skill panel cannot reach OpenCode')
-for (const name of ['ingest-new', 'lint', 'analysis', 'analysis-save', 'gap-review']) {
-  assert.ok(
-    commands.some((entry) => entry.name === name),
-    `Missing command: ${name}`,
-  )
-}
 for (const name of ['wiki-ingest', 'wiki-analysis', 'wiki-analysis-save', 'wiki-lint']) {
   assert.ok(
     agents.some((entry) => entry.name === name),
